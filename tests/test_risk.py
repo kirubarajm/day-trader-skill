@@ -1,6 +1,7 @@
 import datetime
 import io
 import json
+import math
 import os
 import tempfile
 import unittest
@@ -299,6 +300,74 @@ class DayTradeChecks(unittest.TestCase):
         self.assertEqual(verdicts(res), ["PASS"])
         res = check.check([dict(lim, type="market", limit_price=None)], v1(), prices=PRICES, today=V1_TODAY)
         self.assertIn("extended hours needs a limit order", reasons(res))
+
+
+class FractionalQty(unittest.TestCase):
+    def test_a_fractional_bracket_follows_the_config_flag(self):
+        o = tsla(qty="8.5")
+        self.assertIn("whole shares only", reasons(check.check([o], cfg(), now=at(NOW))))
+        self.assertIn("whole shares only", reasons(check.check([o], cfg(fractional=False), now=at(NOW))))
+        bare = cfg()
+        del bare["fractional"]
+        self.assertIn("whole shares only", reasons(check.check([o], bare, now=at(NOW))))
+        self.assertIn("whole shares only", reasons(check.check([o], {"budget": 5000}, now=at(NOW))))
+
+        c = cfg(fractional=True)
+        res = check.check([o], c, now=at(NOW))
+        self.assertEqual(verdicts(res), ["PASS"], reasons(res))
+        r = res["results"][0]
+        cap = float(c["budget"]) * float(c["max_position_pct"]) / 100.0
+        self.assertLessEqual(r["max_loss"], float(c["max_loss_per_trade_usd"]))
+        self.assertLessEqual(r["value_usd"], cap + 0.005)
+        self.assertGreaterEqual(r["value_usd"], float(c["min_order_usd"]))
+        self.assertNotIn("whole shares only", reasons(res))
+        self.assertIn("not sent as a bracket", warnings(res))
+
+        entry = {"symbol": "TSLA", "side": "buy", "qty": "8.5", "type": "market", "time_in_force": "day",
+                 "plan": {"entry": 364.18, "stop": 358.32, "target": 370.04}}
+        res = check.check([entry], c, now=at(NOW))
+        self.assertEqual(verdicts(res), ["PASS"], reasons(res))
+        self.assertIn("plan only", warnings(res))
+        self.assertLessEqual(res["results"][0]["max_loss"], float(c["max_loss_per_trade_usd"]))
+
+    def test_dollar_limits_still_block_a_fraction(self):
+        c = cfg(fractional=True)
+        res = check.check([tsla(qty="9")], c, now=at(NOW))
+        self.assertIn("max loss", reasons(res))
+        self.assertNotIn("whole shares", reasons(res))
+        self.assertIn("not a notional", reasons(check.check(
+            [dict(tsla(qty=None), notional="100")], c, now=at(NOW))))
+
+        cap = float(c["budget"]) * float(c["max_position_pct"]) / 100.0
+        price = cap + 100
+        fit = math.floor(cap / price * 1000000) / 1000000
+        o = bracket("EXP", ("%.6f" % fit).rstrip("0"), price, price - 1, price + 1)
+        res = check.check([o], c, now=at(NOW))
+        self.assertEqual(verdicts(res), ["PASS"], reasons(res))
+        self.assertLessEqual(res["results"][0]["value_usd"], cap + 0.005)
+
+        over = fit + 0.02
+        o2 = bracket("EXP", ("%.6f" % over).rstrip("0"), price, price - 1, price + 1)
+        self.assertIn("position:", reasons(check.check([o2], c, now=at(NOW))))
+
+        tiny = math.floor((float(c["min_order_usd"]) / price / 2) * 1000000) / 1000000
+        o3 = bracket("EXP", ("%.6f" % tiny).rstrip("0"), price, price - 1, price + 1)
+        self.assertIn("minimum order", reasons(check.check([o3], c, now=at(NOW))))
+
+        wide = cfg(fractional=True, max_position_pct=100, max_order_usd=float(c["budget"]) * 10,
+                   max_loss_per_trade_usd=float(c["budget"]), min_reward_risk=0)
+        budget = float(wide["budget"])
+        buf = budget * float(wide["cash_buffer_pct"]) / 100.0
+        px = 100.0
+        qty = (budget - buf + 10) / px
+        o4 = bracket("CASH", ("%.6f" % qty).rstrip("0").rstrip("."), px, px - 1, px + 1)
+        self.assertIn("cash:", reasons(check.check([o4], wide, now=at(NOW))))
+
+        passed = check.check([tsla(qty="8.5")], c, now=at(NOW))
+        ml = passed["results"][0]["max_loss"]
+        daily = float(c["max_daily_loss_usd"])
+        st = {"orders": [placed("AAPL", max_loss=round(daily - ml + 1, 2))]}
+        self.assertIn("daily loss", reasons(check.check([tsla(qty="8.5")], c, state=st, now=at(NOW))))
 
 
 class Exits(unittest.TestCase):

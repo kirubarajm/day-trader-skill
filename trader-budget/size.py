@@ -13,21 +13,29 @@ checks the order and trader-broker asks you yes or no.
     python3 size.py --limit 364.00 --write           # a limit order at 364.00
     python3 size.py --now "2026-10-19 10:15" --json  # pin the clock (New York time)
 
-How many shares. Whole shares only: Alpaca takes no fractions in a bracket.
+How many shares. Whole shares unless "fractional" is true (a missing key
+counts as false). The share count is the floor of the smallest of:
 
-    shares = floor of the smallest of
-      max loss       max_loss_per_trade_usd / risk per share (entry minus stop)
-      position cap   budget x max_position_pct / entry
-      max order      max_order_usd / entry
-      cash           (budget minus the cash buffer) / entry
-                     (and no more than the cash in trader/portfolio.json, if you have one)
+    max loss       max_loss_per_trade_usd / risk per share (entry minus stop)
+    position cap   budget x max_position_pct / entry
+    max order      max_order_usd / entry
+    cash           (budget minus the cash buffer) / entry
+                   (and no more than the cash in trader/portfolio.json, if you have one)
+
+Whole shares use integer division. With "fractional": true the same dollar
+limits apply, and the count is cut off at 6 decimal places so the dollars
+still fit. That fraction is not written as a bracket. Alpaca rejects a
+fractional bracket, and Robinhood's stop/target pair (place_advanced_order)
+takes whole shares only. The stop and target stay in the plan.
 
 The entry it sizes at: a limit order's limit price; for a market order the
 plan's entry, or the price in trader/prices.json if that is fresh (under 15
 minutes old) and higher, because a price that ran up since the plan means a
-bigger loss at the same stop. Zero shares (the stop is too far away for your
-max loss) is a plain refusal: no order is written. So is a reward:risk under
-min_reward_risk (the price ran toward the target since the plan).
+bigger loss at the same stop. A fractional limit is a refusal: both brokers
+take a fraction on a market order, not on a limit. Zero shares (the stop is
+too far away for your max loss, or one whole share does not fit) is a plain
+refusal: no order is written. So is a reward:risk under min_reward_risk (the
+price ran toward the target since the plan).
 
 Weights mode (kept from v1, no longer the headline): split a budget across a
 list of stocks by weight.
@@ -272,12 +280,39 @@ def round_cent(x):
     return math.floor(float(x) * 100 + 0.5 + EPS) / 100.0
 
 
-def shares_for(usd, per_share):
-    """Whole shares that fit in usd at per_share, in exact integer cents."""
+def _is_whole(n):
+    return isinstance(n, int) or (isinstance(n, float) and float(n).is_integer())
+
+
+def format_qty(n):
+    """"8", "0.5", "0.815217". At most 6 decimal places, no trailing zeros.
+    6 places is Robinhood's fractional quantity; Alpaca allows 9."""
+    if _is_whole(n):
+        return str(int(round(float(n))))
+    micro = int(math.floor(float(n) * 1000000 + 0.5 + EPS))
+    whole, frac = divmod(micro, 1000000)
+    digits = ("%06d" % frac).rstrip("0")
+    if not digits:
+        return str(whole)
+    return "%d.%s" % (whole, digits)
+
+
+def shares_for(usd, per_share, fractional=False):
+    """Shares that fit in usd at per_share, in exact integer cents.
+
+    Whole shares unless fractional is true, then truncated to 6 decimal places
+    so qty times the price never rounds up through the dollar limit."""
     u, p = int(round(float(usd) * 100)), int(round(float(per_share) * 100))
     if p <= 0 or u <= 0:
         return 0
-    return u // p
+    if not fractional:
+        return u // p
+    micro = (u * 1000000) // p
+    if micro <= 0:
+        return 0
+    if micro % 1000000 == 0:
+        return micro // 1000000
+    return micro / 1000000.0
 
 
 def _price(x):
@@ -363,21 +398,24 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
         cash_note = "cash %s in trader/portfolio.json minus the %s buffer" % (money(cash), money(cash_buffer))
     available = max(round(available, 2), 0.0)
 
+    fractional = bool(c.get("fractional", False))
     limits = []
     max_loss = _f(c.get("max_loss_per_trade_usd"))
     if max_loss:
-        limits.append({"name": "max loss", "usd": max_loss, "per": risk, "shares": shares_for(max_loss, risk),
+        limits.append({"name": "max loss", "usd": max_loss, "per": risk,
+                       "shares": shares_for(max_loss, risk, fractional),
                        "how": "%s max loss / %s risk a share" % (money(max_loss), _price(risk))})
     cap_pct = _f(c.get("max_position_pct"))
     if cap_pct:
         cap = round(budget * cap_pct / 100.0, 2)
-        limits.append({"name": "position cap", "usd": cap, "per": ref, "shares": shares_for(cap, ref),
+        limits.append({"name": "position cap", "usd": cap, "per": ref, "shares": shares_for(cap, ref, fractional),
                        "how": "%s%% of %s = %s / %s" % (_num(cap_pct), money(budget), money(cap), _price(ref))})
     max_order = _f(c.get("max_order_usd"))
     if max_order:
-        limits.append({"name": "max order", "usd": max_order, "per": ref, "shares": shares_for(max_order, ref),
+        limits.append({"name": "max order", "usd": max_order, "per": ref,
+                       "shares": shares_for(max_order, ref, fractional),
                        "how": "%s / %s" % (money(max_order), _price(ref))})
-    limits.append({"name": "cash", "usd": available, "per": ref, "shares": shares_for(available, ref),
+    limits.append({"name": "cash", "usd": available, "per": ref, "shares": shares_for(available, ref, fractional),
                    "how": "%s = %s / %s" % (cash_note, money(available), _price(ref))})
 
     qty = max(0, min(l["shares"] for l in limits))
@@ -400,8 +438,17 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
                    "would block it. No order. Skip it, or make a new plan with trader-exit."
                    % (reward_c / float(risk_c), _price(target), _price(ref), _price(stop), _num(c["min_reward_risk"])))
     elif cost < float(c.get("min_order_usd") or 0) - 0.005:
-        refusal = ("%d share%s of %s is %s, under your %s minimum order. No order."
-                   % (qty, "" if qty == 1 else "s", sym, money(cost), money(c["min_order_usd"])))
+        if _is_whole(qty):
+            n = int(round(qty))
+            refusal = ("%d share%s of %s is %s, under your %s minimum order. No order."
+                       % (n, "" if n == 1 else "s", sym, money(cost), money(c["min_order_usd"])))
+        else:
+            refusal = ("%s shares of %s is %s, under your %s minimum order. No order."
+                       % (format_qty(qty), sym, money(cost), money(c["min_order_usd"])))
+    elif fractional and limit is not None and not _is_whole(qty):
+        refusal = ("%s shares is a fraction, and a limit order takes whole shares only "
+                   "(Alpaca and Robinhood take a fraction on a market order). No order."
+                   % format_qty(qty))
     return {
         "symbol": sym, "side": "buy", "setup": plan.get("setup", ""), "date": plan.get("date"),
         "entry_time": plan.get("entry_time", ""), "entry_plan": round_cent(entry_plan),
@@ -416,23 +463,33 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
 
 
 def bracket_order(s):
-    """The one proposed order, Alpaca place_stock_order fields (strings) plus why and plan."""
+    """The one proposed order, Alpaca place_stock_order fields (strings) plus why and plan.
+
+    A whole-share qty is a bracket. A fraction is the entry only: Alpaca rejects a
+    fractional bracket, and Robinhood cannot attach a stop and target to one.
+    The plan still carries the stop and the target."""
     if s["refusal"] or s["qty"] <= 0:
         return None
-    o = {"symbol": s["symbol"], "side": "buy", "qty": str(int(s["qty"])), "type": s["order_type"],
-         "time_in_force": "day"}
+    whole = _is_whole(s["qty"])
+    o = {"symbol": s["symbol"], "side": "buy",
+         "qty": str(int(s["qty"])) if whole else format_qty(s["qty"]),
+         "type": s["order_type"], "time_in_force": "day"}
     if s["order_type"] == "limit":
         o["limit_price"] = _price(s["entry"])
     setup = SETUP_WORDS.get(s["setup"], s["setup"] or "day trade")
-    why = ("%s on %s: %d shares, bound by your %s (%d x %s = %s at the stop)"
-           % (setup, s["symbol"], s["qty"], {"max loss": "%s max loss per trade" % money(s["max_loss_per_trade_usd"] or 0),
-                                             "position cap": "position cap", "max order": "max order",
-                                             "cash": "cash after the buffer"}[s["bound_by"]],
-              s["qty"], _price(s["risk_per_share"]), money(s["max_loss"])))
+    bound = {"max loss": "%s max loss per trade" % money(s["max_loss_per_trade_usd"] or 0),
+             "position cap": "position cap", "max order": "max order",
+             "cash": "cash after the buffer"}[s["bound_by"]]
+    if whole:
+        why = ("%s on %s: %d shares, bound by your %s (%d x %s = %s at the stop)"
+               % (setup, s["symbol"], s["qty"], bound, s["qty"], _price(s["risk_per_share"]), money(s["max_loss"])))
+        o["order_class"] = "bracket"
+        o["take_profit_limit_price"] = _price(s["target"])
+        o["stop_loss_stop_price"] = _price(s["stop"])
+    else:
+        why = ("%s on %s: %s shares, bound by your %s (%s x %s = %s at the stop)"
+               % (setup, s["symbol"], o["qty"], bound, o["qty"], _price(s["risk_per_share"]), money(s["max_loss"])))
     o.update({
-        "order_class": "bracket",
-        "take_profit_limit_price": _price(s["target"]),
-        "stop_loss_stop_price": _price(s["stop"]),
         "why": why,
         "plan": {"entry": s["entry"], "stop": s["stop"], "target": s["target"],
                  "risk_per_share": s["risk_per_share"], "max_loss": s["max_loss"], "setup": s["setup"],
@@ -457,25 +514,46 @@ def plan_report(s, order, notes=()):
                  % (_price(s["entry"]), src, _price(s["risk_per_share"]), _price(s["entry"]), _price(s["stop"]),
                     s["reward_risk"]))
     lines.append("")
-    lines.append("Limits (whole shares; the smallest one wins):")
-    for l in s["limits"]:
-        lines.append("  %-13s %-58s %3d shares%s" % (l["name"], l["how"], l["shares"],
-                                                      "  <- binds" if l["binds"] else ""))
+    whole_limits = all(_is_whole(l["shares"]) for l in s["limits"])
+    if whole_limits:
+        lines.append("Limits (whole shares; the smallest one wins):")
+        for l in s["limits"]:
+            lines.append("  %-13s %-58s %3d shares%s" % (l["name"], l["how"], l["shares"],
+                                                          "  <- binds" if l["binds"] else ""))
+    else:
+        lines.append("Limits (6 decimal places; the smallest one wins):")
+        for l in s["limits"]:
+            lines.append("  %-13s %-58s %8s shares%s" % (l["name"], l["how"], format_qty(l["shares"]),
+                                                          "  <- binds" if l["binds"] else ""))
     lines.append("")
     if order is None:
         lines.append("No order: " + s["refusal"])
         lines.append("Education and tooling, not financial advice.")
         return "\n".join(lines)
-    lines.append("Size: %d shares of %s = %s at %s. Max loss at the stop: %d x %s = %s."
-                 % (s["qty"], s["symbol"], money(s["cost"]), _price(s["entry"]), s["qty"],
-                    _price(s["risk_per_share"]), money(s["max_loss"])))
+    if _is_whole(s["qty"]):
+        lines.append("Size: %d shares of %s = %s at %s. Max loss at the stop: %d x %s = %s."
+                     % (s["qty"], s["symbol"], money(s["cost"]), _price(s["entry"]), s["qty"],
+                        _price(s["risk_per_share"]), money(s["max_loss"])))
+    else:
+        qtxt = format_qty(s["qty"])
+        lines.append("Size: %s shares of %s = %s at %s. Max loss at the stop: %s x %s = %s."
+                     % (qtxt, s["symbol"], money(s["cost"]), _price(s["entry"]), qtxt,
+                        _price(s["risk_per_share"]), money(s["max_loss"])))
     lines.append("A stop is an order, not a promise: in a fast market it can fill below %s." % _price(s["stop"]))
     lines.append("")
-    lines.append("Proposed bracket order (place_stock_order arguments, nothing has been placed):")
     how = "limit %s" % order["limit_price"] if order["type"] == "limit" else "market"
-    lines.append("  buy %s %s, %s, day, take-profit %s, stop-loss %s"
-                 % (order["qty"], order["symbol"], how, order["take_profit_limit_price"],
-                    order["stop_loss_stop_price"]))
+    if order.get("order_class") == "bracket":
+        lines.append("Proposed bracket order (place_stock_order arguments, nothing has been placed):")
+        lines.append("  buy %s %s, %s, day, take-profit %s, stop-loss %s"
+                     % (order["qty"], order["symbol"], how, order["take_profit_limit_price"],
+                        order["stop_loss_stop_price"]))
+    else:
+        lines.append("Proposed order (the entry only; the stop and target stay in the plan. "
+                     "Nothing has been placed):")
+        lines.append("  buy %s %s, %s, day. Stop %s, target %s, in the plan, not on the order."
+                     % (order["qty"], order["symbol"], how, _price(s["stop"]), _price(s["target"])))
+        lines.append("Alpaca rejects a fractional bracket. Robinhood's stop and target pair takes "
+                     "whole shares only, so it cannot be attached to this quantity.")
     if s["flat_by"]:
         lines.append("Flat by %s New York: anything still open then gets closed (trader-alerts rings, "
                      "trader-broker flatten)." % s["flat_by"])

@@ -303,5 +303,60 @@ class Flow(unittest.TestCase):
         self.assertNotIn("Traceback", err)
 
 
+class FractionalTickets(unittest.TestCase):
+    def order(self, **over):
+        o = {"symbol": "EXP", "side": "buy", "qty": "0.5", "type": "market", "time_in_force": "day",
+             "why": "sized",
+             "plan": {"entry": 200.0, "stop": 100.0, "target": 300.0, "max_loss": 50.0}}
+        o.update(over)
+        return o
+
+    def test_alpaca_does_not_send_a_fractional_bracket(self):
+        order = self.order(order_class="bracket", take_profit_limit_price="300.00",
+                           stop_loss_stop_price="100.00")
+        text, _ = ticket.render(order, 1, 1, {"broker": "alpaca", "paper": True}, None, {"orders": []}, TODAY)
+        self.assertIn("PAPER account, Alpaca", text)
+        payload = json.loads(text[text.index("{"):text.rindex("}") + 1])
+        self.assertEqual(payload, {"symbol": "EXP", "side": "buy", "qty": "0.5", "type": "market",
+                                   "time_in_force": "day"})
+        self.assertIn("entry only", text)
+        plain, _ = ticket.render(self.order(), 1, 1, {"broker": "alpaca", "paper": True}, None, {"orders": []}, TODAY)
+        self.assertIn("entry only", plain)
+        self.assertNotIn("order_class", plain)
+
+    def test_robinhood_fractional_buy_is_a_share_quantity(self):
+        text, _ = ticket.render(self.order(), 1, 1, {"broker": "robinhood", "paper": True}, None, {"orders": []}, TODAY)
+        self.assertIn("PAPER account, Robinhood", text)
+        self.assertNotIn("place_stock_order", text)
+        self.assertIn("place_equity_order", text)
+        self.assertIn("place_advanced_order", text)
+        self.assertIn("whole shares", text)
+        self.assertIn("dollar_amount", text)
+        self.assertNotIn('"dollar_amount"', text)
+        self.assertNotIn('"side": "sell"', text)
+        payload = json.loads(text[text.index("{"):text.index("}") + 1])
+        self.assertEqual(payload, {"symbol": "EXP", "side": "buy", "type": "market", "time_in_force": "gfd",
+                                   "market_hours": "regular_hours", "quantity": "0.5"})
+
+    def test_robinhood_whole_shares_are_an_entry_then_a_pair(self):
+        text, _ = ticket.render(tsla(), 1, 1, {"broker": "robinhood", "paper": True}, None, {"orders": []}, TODAY)
+        self.assertNotIn("place_stock_order", text)
+        self.assertIn("place_equity_order", text)
+        self.assertIn("place_advanced_order", text)
+        self.assertIn("0.25%", text)
+        self.assertIn("$0.10", text)
+        self.assertIn('"quantity": "8"', text)
+        self.assertIn('"side": "sell"', text)
+        self.assertIn('"take_profit_limit_price": "370.04"', text)
+        self.assertIn('"stop_loss_stop_price": "358.32"', text)
+
+    def test_a_fractional_limit_is_not_sent(self):
+        order = self.order(type="limit", limit_price="200.00")
+        for broker in ("alpaca", "robinhood"):
+            text, _ = ticket.render(order, 1, 1, {"broker": broker, "paper": True}, None, {"orders": []}, TODAY)
+            self.assertIn("Not sent", text, broker)
+            self.assertNotIn("with exactly:", text, broker)
+
+
 if __name__ == "__main__":
     unittest.main()

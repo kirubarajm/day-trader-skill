@@ -61,7 +61,7 @@ batch that is fine order by order but breaks a limit together is caught.
 
 | check | blocks when |
 | --- | --- |
-| format | no symbol, side not buy or sell, both or neither of qty and notional, a notional order that is not market + day (Alpaca's rule), a limit order with no limit price; a bracket that is not whole shares, not `day` or `gtc`, or misses its stop-loss or take-profit |
+| format | no symbol, side not buy or sell, both or neither of qty and notional, a notional order that is not market + day (Alpaca's rule), a limit order with no limit price; a bracket that is not whole shares (unless `"fractional": true`), not `day` or `gtc`, or misses its stop-loss or take-profit |
 | asset | an option symbol while `allow_options` is false; crypto or anything that is not a US stock or ETF ticker |
 | short | a sell of more than you hold (`allow_short` false) |
 | blocked | (entries) the ticker is on the `blocked` list |
@@ -80,6 +80,11 @@ batch that is fine order by order but breaks a limit together is caught.
 
 How the numbers work:
 
+- **Fractional qty**. `"fractional": false`, or a missing key, blocks a bracket
+  whose qty is not a whole number ("whole shares only"). `"fractional": true`
+  allows that qty. Every dollar check still applies: minimum order, max order,
+  position cap, cash buffer, max loss per trade, daily loss. The broker may
+  still be unable to rest the stop on that fraction. trader-broker says which.
 - **The entry it measures from**: the limit price for a limit order. For a
   market order, the HIGHER of the plan's entry and a fresh price from
   `trader/prices.json` (under 15 minutes old). A plan written at 10:15 cannot

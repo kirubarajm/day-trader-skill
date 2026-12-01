@@ -23,7 +23,8 @@ What blocks an order (every order):
   format        missing symbol or side, both or neither of qty / notional,
                 notional on anything but a market day order (Alpaca's rule),
                 a limit order without a limit price, unknown type; a bracket
-                that is not whole shares, not day / gtc, or misses a leg
+                that is not whole shares (unless "fractional" is true), not
+                day / gtc, or misses a leg
   asset         options (OCC symbols) unless "allow_options": true; crypto
                 and anything that is not a stock or ETF
   short         selling more than you hold, unless "allow_short": true
@@ -73,7 +74,7 @@ DEFAULTS = {
     "max_orders_per_day": 10, "min_reward_risk": 1.0, "require_stop": True,
     "no_entries_before": "09:45", "no_entries_after": "15:30", "flat_by": "15:55",
     "paper": True, "blocked": [], "allow_options": False, "allow_margin": False, "allow_short": False,
-    "pdt_guard": False,
+    "pdt_guard": False, "fractional": False,
 }
 ALPACA_FIELDS = ("symbol", "side", "qty", "notional", "type", "time_in_force", "limit_price",
                  "stop_price", "trail_price", "trail_percent", "extended_hours", "client_order_id",
@@ -461,8 +462,12 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
         if bracket:
             if notional is not None:
                 reasons.append("format: a bracket order needs a whole-share qty, not a notional amount")
-            elif _f(qty) is not None and abs(_f(qty) - round(_f(qty))) > 1e-9:
+            elif not c.get("fractional") and _f(qty) is not None and abs(_f(qty) - round(_f(qty))) > 1e-9:
                 reasons.append("format: a bracket order takes whole shares only, got qty %r" % qty)
+            elif c.get("fractional") and _f(qty) is not None and abs(_f(qty) - round(_f(qty))) > 1e-9:
+                warns.append("fractional qty: this bracket is not sent as a bracket. Alpaca rejects a "
+                             "fraction in a bracket, and Robinhood's stop and target take whole shares "
+                             "only. The max loss still counts.")
             if tif not in ("day", "gtc"):
                 reasons.append("format: a bracket order needs time_in_force day or gtc, got %r" % tif)
             if o.get("take_profit_limit_price") is None or o.get("stop_loss_stop_price") is None:
@@ -712,7 +717,9 @@ def _pct(x):
 
 def _num(x):
     x = float(x)
-    return str(int(x)) if x == int(x) else ("%.4f" % x).rstrip("0")
+    if abs(x - round(x)) < 1e-9:
+        return str(int(round(x)))
+    return ("%.6f" % x).rstrip("0").rstrip(".")
 
 
 def report(res):

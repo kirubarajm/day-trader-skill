@@ -370,5 +370,129 @@ class WeightsMode(unittest.TestCase):
             self.assertIn("no weights file", err)
 
 
+class FractionalShares(unittest.TestCase):
+    """"fractional": true may size part of a share. false, or a missing key, stays whole shares."""
+
+    def expensive(self, c):
+        """One share costs more than the position cap, the max order and the cash."""
+        cap = round(float(c["budget"]) * float(c["max_position_pct"]) / 100.0, 2)
+        cash = round(float(c["budget"]) * (1 - float(c["cash_buffer_pct"]) / 100.0), 2)
+        price = max(cap, float(c["max_order_usd"]), cash) + 100
+        risk = 1.0
+        return plan(symbol="EXP", entry=price, stop=round(price - risk, 2),
+                    target=round(price + risk * float(c["min_reward_risk"]), 2)), cap, cash, price
+
+    def test_a_partial_share_fits_when_one_share_does_not(self):
+        c = cfg(fractional=True)
+        p, cap, cash, price = self.expensive(c)
+        s = size.size_trade(p, c, today=TODAY)
+        self.assertGreater(s["qty"], 0)
+        self.assertLess(s["qty"], 1)
+        self.assertEqual(s["bound_by"], "position cap")
+        self.assertLessEqual(s["cost"], cap + 0.001)
+        self.assertLessEqual(s["cost"], float(c["max_order_usd"]) + 0.001)
+        self.assertLessEqual(s["cost"], cash + 0.001)
+        self.assertLessEqual(s["max_loss"], float(c["max_loss_per_trade_usd"]) + 0.001)
+        self.assertGreaterEqual(s["cost"], float(c["min_order_usd"]))
+        self.assertIsNone(s["refusal"])
+        o = size.bracket_order(s)
+        self.assertEqual(o["qty"], size.format_qty(s["qty"]))
+        self.assertRegex(o["qty"], r"^\d+\.\d{1,6}$")
+        self.assertAlmostEqual(float(o["qty"]), s["qty"], places=6)
+        self.assertNotIn("order_class", o)
+        self.assertNotIn("stop_loss_stop_price", o)
+        self.assertEqual(o["type"], "market")
+        self.assertEqual(o["plan"]["stop"], p["stop"])
+        self.assertEqual(o["plan"]["target"], p["target"])
+        self.assertLessEqual(o["plan"]["max_loss"], float(c["max_loss_per_trade_usd"]) + 0.001)
+        text = size.plan_report(s, o)
+        self.assertIn(o["qty"], text)
+        self.assertIn("not financial advice", text)
+
+        turned_off = size.size_trade(p, cfg(fractional=False), today=TODAY)
+        self.assertEqual(turned_off["qty"], 0)
+        self.assertIsNone(size.bracket_order(turned_off))
+        missing = cfg()
+        del missing["fractional"]
+        self.assertEqual(size.size_trade(p, missing, today=TODAY)["qty"], 0)
+
+    def test_max_loss_and_min_order_still_bind(self):
+        c = cfg(fractional=True)
+        max_loss = float(c["max_loss_per_trade_usd"])
+        entry, risk = 200.0, max_loss * 2
+        p = plan(symbol="RISK", entry=entry, stop=entry - risk, target=entry + risk)
+        s = size.size_trade(p, c, today=TODAY)
+        self.assertEqual(s["bound_by"], "max loss")
+        self.assertEqual(s["qty"], size.shares_for(max_loss, risk, True))
+        self.assertGreater(s["qty"], 0)
+        self.assertLess(s["qty"], 1)
+        self.assertLessEqual(s["max_loss"], max_loss + 0.001)
+        self.assertGreaterEqual(s["cost"], float(c["min_order_usd"]))
+        self.assertIsNone(s["refusal"])
+        o = size.bracket_order(s)
+        self.assertEqual(o["qty"], size.format_qty(s["qty"]))
+        self.assertNotIn("e", o["qty"].lower())
+        self.assertIsNone(size.bracket_order(size.size_trade(p, cfg(), today=TODAY)))
+
+        min_order = float(c["min_order_usd"])
+        entry, risk = 80.0, 40.0
+        tiny = min_order * risk / entry / 2
+        p2 = plan(symbol="TINY", entry=entry, stop=entry - risk, target=entry + risk)
+        s2 = size.size_trade(p2, cfg(fractional=True, max_loss_per_trade_usd=tiny), today=TODAY)
+        self.assertEqual(s2["bound_by"], "max loss")
+        self.assertGreater(s2["qty"], 0)
+        self.assertLess(s2["cost"], min_order)
+        self.assertIn("minimum order", s2["refusal"])
+        self.assertIn(size.money(min_order), s2["refusal"])
+        self.assertIsNone(size.bracket_order(s2))
+
+    def test_qty_strings_and_a_fractional_limit_is_refused(self):
+        self.assertEqual(size.format_qty(8), "8")
+        self.assertEqual(size.format_qty(8.0), "8")
+        self.assertEqual(size.format_qty(0.50), "0.5")
+        self.assertEqual(size.shares_for(100, 50, fractional=True), 2)
+        self.assertIsInstance(size.shares_for(100, 50, fractional=True), int)
+        c = cfg(fractional=True)
+        p, _, _, price = self.expensive(c)
+        s = size.size_trade(p, c, limit=price, today=TODAY)
+        self.assertGreater(s["qty"], 0)
+        self.assertLess(s["qty"], 1)
+        self.assertIn("limit", s["refusal"])
+        self.assertIsNone(size.bracket_order(s))
+        with self.assertRaises(size.SizeError):
+            size.size_trade(plan(), cfg(fractional=True, blocked=["TSLA"]), today=TODAY)
+        with self.assertRaises(size.SizeError):
+            size.size_trade(plan(side="sell"), cfg(fractional=True), today=TODAY)
+
+    def test_cli_writes_the_fractional_qty_string(self):
+        c = cfg(fractional=True)
+        p, cap, cash, price = self.expensive(c)
+        with tempfile.TemporaryDirectory() as d:
+            plan_path, cfg_path = os.path.join(d, "plan.json"), os.path.join(d, "config.json")
+            out = os.path.join(d, "orders.json")
+            with open(plan_path, "w") as fh:
+                json.dump(p, fh)
+            with open(cfg_path, "w") as fh:
+                json.dump(c, fh)
+            code, text, _ = run(["--plan", plan_path, "--config", cfg_path, "--portfolio", os.path.join(d, "none"),
+                                 "--now", NOW, "--write", out, "--json"])
+            self.assertEqual(code, 0, text)
+            sizing = json.loads(text)["sizing"]
+            with open(out) as fh:
+                doc = json.load(fh)
+            order = doc["orders"][0]
+            self.assertEqual(order["qty"], size.format_qty(sizing["qty"]))
+            self.assertRegex(order["qty"], r"^\d+\.\d{1,6}$")
+            self.assertNotIn("order_class", order)
+            self.assertLessEqual(order["plan"]["max_loss"], float(c["max_loss_per_trade_usd"]) + 0.001)
+            whole = cfg(fractional=False)
+            with open(cfg_path, "w") as fh:
+                json.dump(whole, fh)
+            code, _, _ = run(["--plan", plan_path, "--config", cfg_path, "--portfolio", os.path.join(d, "none"),
+                              "--now", NOW, "--write", out + ".2"])
+            self.assertEqual(code, 1)
+            self.assertFalse(os.path.exists(out + ".2"))
+
+
 if __name__ == "__main__":
     unittest.main()

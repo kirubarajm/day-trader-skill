@@ -122,7 +122,46 @@ and never put an order tool in `allow`.
 ticket shows it. A bracket is whole shares only, with `time_in_force` day or
 gtc. After the entry fills, the stop-loss and the take-profit wait at the
 broker as two orders that cancel each other. They are day orders too, so they
-end at the close: one more reason to be flat by then.
+end at the close: one more reason to be flat by then. Do not send a fractional
+`qty` with `order_class` bracket. Alpaca rejects it. With `"fractional": true`
+the ticket's Alpaca call is the entry only: market, day, `qty` (a string such
+as `"0.815217"`). The stop and target stay in the plan and are not resting at
+Alpaca. Say that.
+
+## Robinhood
+
+Set `"broker": "robinhood"` when the order goes to the user's Robinhood MCP.
+The ticket then prints Robinhood arguments, not `place_stock_order`. The
+three gates still come first. `account_number` is the user's; never invent one.
+After the user's yes, call `review_equity_order` with the ticket's arguments.
+If it returns an alert, stop and show it. If it does not, call
+`place_equity_order` with the same arguments. Robinhood asks the user to
+approve in the app. That approval is the last gate. Do not ask a second time
+in the chat between review and place, and do not skip the app.
+
+Robinhood is not a one-shot bracket. The entry is `place_equity_order`. Send
+exactly one of `quantity` or `dollar_amount`. This pack sends `quantity`, the
+sized share count. `dollar_amount` is the other form a market order accepts
+(`type` market, `time_in_force` gfd); do not send both. A fraction is only
+valid on `type` market, `time_in_force` gfd, `market_hours` regular_hours, up
+to 6 decimal places, and not on a short. A limit, stop, or stop-limit takes
+whole shares.
+
+After a whole-share fill, the stop and target are a second order:
+`review_advanced_order`, then `place_advanced_order`, side sell to protect a
+long, the same whole `quantity`, `take_profit_limit_price` and
+`stop_loss_stop_price`. Robinhood rejects the pair unless each price is at
+least 0.25% from the last trade and the two prices are at least $0.10 apart.
+The stop leg is a stop-market. Do not send the pair before the entry has filled.
+
+A fractional fill cannot take that pair. `place_advanced_order` takes a
+whole-share quantity, and a stop or a limit also takes whole shares. Do not
+call it with a fractional quantity, and do not say the stop is at Robinhood.
+`require_stop` still applies: the plan has a stop, the size is still the max
+loss at that stop, and trader-risk still blocks an entry with no stop. The
+stop is watched with trader-alerts. Getting out is a market sell of the same
+fractional quantity (gfd, regular hours), through trader-risk and a new yes.
+`cancel_advanced_order` is only for a whole-share pair that is actually open.
 
 ## Setup B: Interactive Brokers (connector in Claude's directory)
 
@@ -145,8 +184,11 @@ that draft orders to Needs approval too.
    If it prints "Not recorded", the reply was not an explicit yes for this
    order (for example "sure", "yes to all", or a yes that names a different
    stock or amount). Ask again. Never turn a reply into a yes yourself.
-4. Only after "Recorded your yes", call `place_stock_order` with exactly the
-   JSON the ticket printed. Claude's card appears: Allow once or Deny.
+4. Only after "Recorded your yes", call the tool the ticket printed, with
+   exactly that JSON. Alpaca: `place_stock_order`, then Claude's card (Allow
+   once or Deny). Do not send a fractional `qty` on a bracket. Robinhood:
+   `review_equity_order`, then `place_equity_order`, then the approval in the
+   Robinhood app. Do not call `place_advanced_order` with a fractional quantity.
 5. Record what happened: `ticket.py result --index N --status placed
    --broker-id <id> --filled-qty Q --filled-price P` (the fill from the
    response or `get_open_position`), or `--status denied`, or `--status failed`

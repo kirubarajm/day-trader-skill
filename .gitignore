@@ -1,0 +1,6 @@
+# Runtime files written by the skills. Never commit.
+trader/
+
+# Python bytecode from tests and script runs.
+__pycache__/
+*.py[cod]

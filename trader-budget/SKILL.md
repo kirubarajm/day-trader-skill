@@ -3,10 +3,12 @@ name: trader-budget
 description: >-
   Budget Manager. Sizes every position to your budget and your max loss per
   trade. Reads the trade plan from trader-exit (entry, stop, target), finds
-  the whole shares that fit inside four limits (max loss per trade, position
+  the shares that fit inside four limits (max loss per trade, position
   cap, max order, cash after your buffer), says which limit decided it, and
-  writes ONE bracket order (entry, stop-loss, take-profit) to
-  trader/orders.json in the exact shape of Alpaca's place_stock_order. A stop
+  writes ONE order to trader/orders.json. Whole shares unless "fractional"
+  is true. A whole-share order is a bracket in the shape of Alpaca's
+  place_stock_order. A fraction is the entry only, and the stop and target
+  stay in the plan. A stop
   too far away for your max loss is a plain refusal, not a smaller order.
   Nothing is placed. Use when the user says "how many shares", "size this
   trade", "how much should I buy", "I have $5,000", "I only want to risk $50
@@ -61,6 +63,7 @@ If `trader/config.json` does not exist, copy `config.example.json` into
   **min_reward_risk** (1.0), **require_stop** (true), **no_entries_before** / **no_entries_after**
   ("09:45" / "15:30") and **flat_by** ("15:55"), all New York time.
 - **blocked**: tickers they never want to trade.
+- **fractional**: false (the example, and a missing key) keeps whole shares. true allows part of a share, still inside the same dollar limits.
 - Keep **paper** true until they have watched it work on a paper account.
 
 ## Step 2: size the trade
@@ -69,8 +72,8 @@ If `trader/config.json` does not exist, copy `config.example.json` into
 python3 "${CLAUDE_SKILL_DIR}/size.py" --write
 ```
 
-Whole shares only: Alpaca takes no fractions in a bracket order. The size is
-the smallest of four limits:
+Whole shares unless `"fractional": true`. Either way the size is the smallest
+of four limits, in dollars:
 
 | limit | shares |
 | --- | --- |
@@ -84,11 +87,21 @@ plan's entry, or the price in `trader/prices.json` if it is fresh (under 15
 minutes old) and higher. A price that ran up since the plan means a bigger
 loss at the same stop, so fewer shares. A lower price never shrinks the risk.
 
+With `"fractional": true` the share count is cut off at 6 decimal places, so
+the dollars still fit every limit. One whole share can cost more than the
+position cap and a fraction of it can still fit. The order written is the
+entry only, not a bracket: Alpaca rejects a fractional bracket, and
+Robinhood cannot put a stop and a target on a fractional quantity (trader-broker).
+The stop and target stay in the plan. `qty` in the order is a string, `"8"`
+or `"0.815217"`. A fractional limit is refused. Both brokers take a fraction
+on a market order.
+
 It refuses, and writes no order, when: the size is zero shares, the order is
 under the minimum, reward:risk is under `min_reward_risk`, the stop is not
 below the entry, the target is not above it (the move already happened), the
-plan is for another day, the ticker is blocked, or the plan is a short. Say
-the reason to the user in one line.
+plan is for another day, the ticker is blocked, the plan is a short, or the
+qty is a fraction and the order is a limit. Say the reason to the user in
+one line.
 
 ## Step 3: show the user
 

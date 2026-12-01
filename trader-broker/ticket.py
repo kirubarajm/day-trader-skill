@@ -7,7 +7,11 @@ work around the one moment that matters, your yes:
   show      renders each proposed order as a plain-English ticket plus the
             exact JSON Claude will send to Alpaca's place_stock_order tool.
             A bracket order shows its stop-loss, take-profit and the max loss
-            at the stop. An order is READY only if trader-risk passed THIS
+            at the stop. With "broker": "robinhood" the ticket prints
+            review_equity_order / place_equity_order instead, and a whole-share
+            stop and target as place_advanced_order after the fill. A fractional
+            qty is never sent as an Alpaca bracket or a Robinhood stop/target
+            pair. An order is READY only if trader-risk passed THIS
             exact order today (matched by fingerprint) and nobody has decided
             on it yet.
   approve   records your explicit yes for ONE order, with your reply word for
@@ -37,6 +41,7 @@ import argparse
 import datetime
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -174,6 +179,129 @@ def tool_input(order):
         if k in order and order[k] is not None:
             out[k] = _str_num(order[k]) if k in STRING_FIELDS else order[k]
     return out
+
+
+def is_fractional_qty(order):
+    q = _f(order.get("qty"))
+    return q is not None and abs(q - round(q)) > 1e-9
+
+
+def _qty_text(v):
+    """Share count as a string: "8", "0.5", at most 6 decimal places."""
+    q = _f(v)
+    if q is None:
+        return str(v)
+    if abs(q - round(q)) < 1e-9:
+        return str(int(round(q)))
+    micro = int(math.floor(q * 1000000 + 0.5))
+    whole, frac = divmod(micro, 1000000)
+    digits = ("%06d" % frac).rstrip("0")
+    if not digits:
+        return str(whole)
+    return "%d.%s" % (whole, digits)
+
+
+def alpaca_call(order):
+    """place_stock_order arguments Alpaca will accept.
+
+    A fractional bracket is not sent: Alpaca rejects it. The call is the entry
+    only, a market day order with qty. A fractional limit is not sent either
+    (the order reference allows a fractional qty on market day orders)."""
+    if is_fractional_qty(order) and str(order.get("type", "market")) != "market":
+        return None
+    inp = tool_input(order)
+    if not is_fractional_qty(order):
+        return inp
+    for k in ("order_class", "take_profit_limit_price", "stop_loss_stop_price", "stop_loss_limit_price"):
+        inp.pop(k, None)
+    inp["type"] = "market"
+    inp["time_in_force"] = "day"
+    inp["qty"] = _qty_text(order.get("qty"))
+    inp.pop("notional", None)
+    return inp
+
+
+def robinhood_entry(order):
+    """review_equity_order / place_equity_order arguments.
+
+    Exactly one of quantity or dollar_amount. This pack sends quantity, the
+    sized share count. A fraction is a market order, time_in_force gfd,
+    market_hours regular_hours. A fractional limit returns None: Robinhood
+    rejects it."""
+    if is_fractional_qty(order) and str(order.get("type", "market")) != "market":
+        return None
+    if order.get("qty") is None and order.get("notional") is not None:
+        return {"symbol": order.get("symbol"), "side": str(order.get("side", "buy")),
+                "type": "market", "dollar_amount": _str_num(order["notional"]),
+                "time_in_force": "gfd", "market_hours": "regular_hours"}
+    out = {"symbol": order.get("symbol"), "side": str(order.get("side", "buy")),
+           "type": "market" if is_fractional_qty(order) else str(order.get("type", "market")),
+           "time_in_force": "gfd", "market_hours": "regular_hours",
+           "quantity": _qty_text(order.get("qty"))}
+    if out["type"] == "limit" and order.get("limit_price") is not None:
+        out["limit_price"] = _p(order["limit_price"])
+    return out
+
+
+def robinhood_oco(order):
+    """Stop and target after a whole-share fill (place_advanced_order).
+
+    None for a fractional qty: that tool takes a whole-share quantity, and a
+    stop or limit order also takes whole shares, so the pair cannot be attached."""
+    if is_fractional_qty(order) or order.get("qty") is None:
+        return None
+    stop = order.get("stop_loss_stop_price") or (order.get("plan") or {}).get("stop")
+    target = order.get("take_profit_limit_price") or (order.get("plan") or {}).get("target")
+    if _f(stop) is None or _f(target) is None:
+        return None
+    side = "sell" if str(order.get("side", "buy")).lower() == "buy" else "buy"
+    return {"symbol": order.get("symbol"), "side": side, "quantity": _qty_text(order.get("qty")),
+            "time_in_force": "gfd", "market_hours": "regular_hours",
+            "take_profit_limit_price": _p(target), "stop_loss_stop_price": _p(stop)}
+
+
+def _json_lines(obj):
+    return ["    " + line for line in json.dumps(obj, indent=2).splitlines()]
+
+
+def robinhood_lines(order):
+    """What the assistant may send to Robinhood. No account number: that is the user's."""
+    lines = []
+    entry = robinhood_entry(order)
+    if entry is None:
+        lines.append("  Not sent. Robinhood takes a fraction only on a market order, gfd, regular hours.")
+        lines.append("  A fractional limit is rejected. Nothing should be placed.")
+        return lines
+    lines.append("  Robinhood is not a one-shot bracket. The account number is the user's.")
+    lines.append("  Entry: review_equity_order, then place_equity_order, with exactly:")
+    lines.extend(_json_lines(entry))
+    if "quantity" in entry:
+        lines.append("  quantity is the sized share count. dollar_amount is the other form a market")
+        lines.append("  gfd order accepts. Send one of them, not both.")
+    if is_fractional_qty(order) and str(order.get("side", "")).lower() == "buy":
+        lines.append("  A fraction is only valid on type market, time_in_force gfd, market_hours")
+        lines.append("  regular_hours, up to 6 decimal places, and not on a short.")
+        lines.append("  Do not call place_advanced_order with this quantity. It takes whole shares")
+        lines.append("  only, and a stop or a limit is whole shares only, so this position cannot")
+        lines.append("  get a broker stop and target. The plan stop still counts for require_stop")
+        lines.append("  and the max loss, but it is not resting at Robinhood. Watch it with")
+        lines.append("  trader-alerts. Getting out is a market sell of this same quantity, after")
+        lines.append("  trader-risk and a new yes.")
+        return lines
+    if is_fractional_qty(order):
+        lines.append("  A fractional sell is a market order, gfd, regular hours. Do not call")
+        lines.append("  place_advanced_order: its quantity is whole shares only.")
+        return lines
+    oco = robinhood_oco(order)
+    if oco is None:
+        return lines
+    lines.append("  After the fill, the stop and target are a separate pair: review_advanced_order,")
+    lines.append("  then place_advanced_order, with exactly:")
+    lines.extend(_json_lines(oco))
+    lines.append("  Robinhood rejects that pair unless each price is at least 0.25% from the last")
+    lines.append("  trade and the two prices are at least $0.10 apart. The stop leg is a stop-market.")
+    lines.append("  Whole shares only. Do not send the pair before the entry has filled.")
+    return lines
 
 
 def _money(v):
@@ -354,7 +482,8 @@ def render(order, idx, total, cfg, risk, state, today):
     broker = str(cfg.get("broker", "alpaca")).lower()
     paper = cfg.get("paper", True)
     acct = "PAPER account" if paper else "LIVE ACCOUNT, REAL MONEY"
-    lines = ["ORDER %d of %d, %s, %s" % (idx, total, acct, "Interactive Brokers" if broker == "ibkr" else "Alpaca")]
+    who = {"ibkr": "Interactive Brokers", "robinhood": "Robinhood"}.get(broker, "Alpaca")
+    lines = ["ORDER %d of %d, %s, %s" % (idx, total, acct, who)]
     for part in plain_parts(order):
         lines.append("  " + part)
     if order.get("why"):
@@ -365,13 +494,23 @@ def render(order, idx, total, cfg, risk, state, today):
     if broker == "ibkr":
         lines.append("  Claude drafts this with the Interactive Brokers connector. IBKR sends it to your")
         lines.append("  IBKR account, and it only goes to the market after you approve it there.")
+    elif broker == "robinhood":
+        lines.extend(robinhood_lines(order))
+    elif is_fractional_qty(order) and str(order.get("type", "market")) != "market":
+        lines.append("  Not sent. A fractional limit is not placed: send a market order, or whole shares.")
+        lines.append("  Alpaca rejects a fractional bracket, and its fractional qty is a market day order.")
     else:
+        call = alpaca_call(order) if is_fractional_qty(order) else tool_input(order)
         lines.append("  Claude will call place_stock_order with exactly:")
-        for l in json.dumps(tool_input(order), indent=2).splitlines():
+        for l in json.dumps(call, indent=2).splitlines():
             lines.append("    " + l)
-        if is_bracket(order):
+        if is_bracket(order) and not is_fractional_qty(order):
             lines.append("  Alpaca places the entry, then the stop-loss and the take-profit as two orders")
             lines.append("  that cancel each other: when one fills, the other is canceled.")
+        elif is_fractional_qty(order):
+            lines.append("  Alpaca takes no fraction in a bracket, so this call is the entry only")
+            lines.append("  (market, day, qty). The stop and target stay in the plan. They are not")
+            lines.append("  resting at Alpaca.")
     if ready:
         lines.append("  Reply \"yes\" to place this one order, or \"no\" to skip it.")
         if broker != "ibkr":
@@ -382,11 +521,17 @@ def render(order, idx, total, cfg, risk, state, today):
 def ticket_json(order, idx, cfg, risk, state, today):
     ready, label, rv = status_of(order, risk, state, today)
     loss, stop = max_loss(order)
+    broker = str(cfg.get("broker", "alpaca")).lower()
+    tool, call = "place_stock_order", tool_input(order)
+    if broker == "robinhood":
+        tool, call = "place_equity_order", robinhood_entry(order)
+    elif is_fractional_qty(order):
+        call = alpaca_call(order)
     return {"index": idx, "ready": ready, "status": label, "plain": plain(order),
             "fingerprint": fingerprint(order), "paper": bool(cfg.get("paper", True)),
-            "broker": cfg.get("broker", "alpaca"), "tool": "place_stock_order",
-            "tool_input": tool_input(order), "why": order.get("why", ""),
-            "bracket": is_bracket(order), "max_loss": loss, "stop": stop}
+            "broker": cfg.get("broker", "alpaca"), "tool": tool,
+            "tool_input": call, "why": order.get("why", ""),
+            "bracket": is_bracket(order) and not is_fractional_qty(order), "max_loss": loss, "stop": stop}
 
 
 # ---------------------------------------------------------------- fills -> portfolio
@@ -516,11 +661,24 @@ def cmd_approve(a):
     state.setdefault("orders", []).append(rec)
     write_json(a.state, state)
     print("Recorded your yes for order %d: %s." % (a.index, plain(order)))
-    if str(cfg.get("broker", "alpaca")).lower() == "ibkr":
+    broker = str(cfg.get("broker", "alpaca")).lower()
+    if broker == "ibkr":
         print("Now draft it with the Interactive Brokers connector; approve it in your IBKR account.")
+    elif broker == "robinhood":
+        print("Now place it at Robinhood. Review first. If review returns an alert, stop and show it.")
+        print("The app asks the user to approve. That is the last gate. Do not skip it.")
+        for line in robinhood_lines(order):
+            print(line)
+        print("Then: ticket.py result --index %d --status placed|denied|failed" % a.index)
+    elif is_fractional_qty(order) and str(order.get("type", "market")) != "market":
+        print("Do not call the broker. A fractional limit is not sent.")
     else:
+        call = alpaca_call(order) if is_fractional_qty(order) else tool_input(order)
         print("Now call place_stock_order with exactly:")
-        print(json.dumps(tool_input(order), indent=2))
+        print(json.dumps(call, indent=2))
+        if is_fractional_qty(order):
+            print("This is the entry only. Alpaca rejects a fractional bracket. The stop and target")
+            print("stay in the plan and are not resting at Alpaca.")
         print("Claude's card shows Allow once / Deny. Then: ticket.py result --index %d --status "
               "placed|denied|failed" % a.index)
     return 0
@@ -603,7 +761,7 @@ def cmd_flatten(a):
     plan = read_json(a.plan, "plan", required=False) or {}
     flat_by = (plan.get("flat_by") if str(plan.get("symbol", "")).upper() == sym else None) \
         or cfg.get("flat_by") or "15:55"
-    order = {"symbol": sym, "side": "sell", "qty": _str_num(qty), "type": "market", "time_in_force": "day",
+    order = {"symbol": sym, "side": "sell", "qty": _qty_text(qty), "type": "market", "time_in_force": "day",
              "why": "flat by %s New York: closes the %s day trade before the close (qty from %s)"
              % (flat_by, sym, source)}
     old = read_json(a.orders, "orders", required=False)
@@ -622,9 +780,16 @@ def cmd_flatten(a):
     print("  1. trader-risk: check.py. A sell that only closes what you hold is never blocked by the daily")
     print("     limits or the entry window.")
     print("  2. ticket.py show, then the user's yes for this one order.")
-    print("  3. If the bracket's stop-loss and take-profit are still open, Alpaca holds these shares for them")
-    print("     and rejects a new sell. Cancel them first: get_orders (status open, nested true), then")
-    print("     cancel_order_by_id for each open leg (Needs approval). Then place_stock_order with the ticket.")
+    if str(cfg.get("broker", "alpaca")).lower() == "robinhood":
+        print("  3. review_equity_order, then place_equity_order: type market, time_in_force gfd,")
+        print("     market_hours regular_hours, quantity %s. A fraction is allowed on that market sell."
+              % _qty_text(qty))
+        print("     If a take-profit / stop-loss pair is open, cancel_advanced_order first. That pair")
+        print("     exists only for a whole-share quantity.")
+    else:
+        print("  3. If the bracket's stop-loss and take-profit are still open, Alpaca holds these shares for them")
+        print("     and rejects a new sell. Cancel them first: get_orders (status open, nested true), then")
+        print("     cancel_order_by_id for each open leg (Needs approval). Then place_stock_order with the ticket.")
     return 0
 
 

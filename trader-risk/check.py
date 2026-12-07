@@ -33,7 +33,12 @@ What blocks an entry (on top):
 
   blocked       a ticker on your "blocked" list
   size          under min_order_usd, over max_order_usd
-  position      the stock would be over max_position_pct of the account
+  position      the stock would be over max_position_pct of the account.
+                With "split_sizing": true the cap is max_single_position_pct
+                (the single-trade ceiling; a missing key uses max_position_pct),
+                the same ceiling trader-budget sizes against, so a trade sized
+                at that ceiling passes. max_order_usd and the loss limits are
+                unchanged.
   cash          the buy would dip into your cash buffer, or need margin
   duplicate     the same symbol and side twice in this batch, or already
                 placed today (trader/state/broker.json)
@@ -69,7 +74,8 @@ import re
 import sys
 
 DEFAULTS = {
-    "budget": None, "cash_buffer_pct": 10, "max_position_pct": 75, "max_order_usd": 4000,
+    "budget": None, "cash_buffer_pct": 10, "max_position_pct": 75,
+    "split_sizing": False, "max_single_position_pct": None, "max_order_usd": 4000,
     "min_order_usd": 5, "max_loss_per_trade_usd": 50, "max_daily_loss_usd": 150, "max_trades_per_day": 3,
     "max_orders_per_day": 10, "min_reward_risk": 1.0, "require_stop": True,
     "no_entries_before": "09:45", "no_entries_after": "15:30", "flat_by": "15:55",
@@ -397,6 +403,32 @@ def day_trades(state, today):
 
 # ---------------------------------------------------------------- the check
 
+def _flag(v):
+    """True for a JSON true or a yes-like string. A missing key is false."""
+    if isinstance(v, str):
+        return v.strip().lower() in ("1", "true", "yes", "on")
+    return bool(v)
+
+
+def position_limit_pct(cfg):
+    """Percent of the account one position may reach.
+
+    Split sizing off: max_position_pct. A missing or zero value means 100,
+    which is what this check did before the split existed.
+    Split sizing on: the single-trade ceiling, max_single_position_pct.
+    A missing or non-positive ceiling falls back to max_position_pct, so the
+    line does not move unless that key is set. trader-budget sizes at the
+    lesser of usable cash divided by the morning's passes and this ceiling,
+    so a trade it sizes at the ceiling is not over this line."""
+    c = cfg or {}
+    if not _flag(c.get("split_sizing")):
+        return float(c.get("max_position_pct") or 100)
+    ceiling = _f(c.get("max_single_position_pct"))
+    if ceiling is None or ceiling <= 0:
+        return float(c.get("max_position_pct") or 100)
+    return float(ceiling)
+
+
 def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=None, price_times=None):
     """Pure function. Returns {"results": [...], "pass": n, "block": n, "warnings": [...]}.
 
@@ -598,11 +630,12 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                 later.append("cash: leaves %s cash, under your %s%% buffer of %s"
                              % (money(max(after_cash, 0)), _pct(c["cash_buffer_pct"]), money(buffer_usd)))
             pos_after = held_value + value
-            limit = total * float(c.get("max_position_pct") or 100) / 100.0
+            cap_pct = position_limit_pct(c)
+            limit = total * cap_pct / 100.0
             if total > 0 and pos_after > limit + CENT:
                 later.append("position: %s would be %s, %.1f%% of the %s account, over your %s%% cap"
                              % (sym, money(pos_after), 100.0 * pos_after / total, money(total),
-                                _pct(c["max_position_pct"])))
+                                _pct(cap_pct)))
         if side == "sell" and sym and kind == "entry":
             if q is not None:
                 over = q > held + 1e-9

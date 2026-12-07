@@ -145,6 +145,10 @@ python3 trader-pelosi/ptr.py index --member pelosi                     # her PTR
 
 `max_confirm` in `trader/config.json` (see `trader-budget/config.example.json`) is how many opening-range candidates the scanner confirms with a full chart, most traded first. When the key is missing it stays 200, which is what the scanner does today. `0` confirms every candidate. `--max-confirm` on the command overrides the config for that run.
 
+`split_sizing` is off unless you set it to true, and a missing key stays off. Each trade is then capped at `max_position_pct` of the smaller of the budget and the live account, the same as before. Turn it on when the morning run can pass several setups through the time machine. N is how many setups passed that morning, and it is never more than the trades still left that day (`max_trades_per_day` minus entries already placed). Each trade is sized at the lesser of two amounts: usable cash divided by N, and the single-trade ceiling. Usable cash is the budget, or the cash on hand when that is lower, minus the cash buffer. The ceiling is `max_single_position_pct` of that same account total. When the key is missing it equals `max_position_pct`, so one pass does not get larger unless you set a higher ceiling. The example sets both percents to 75.
+
+With a $10,000 budget, a 10% cash buffer (usable cash $9,000) and a 75% ceiling ($7,500): one pass is sized up to $7,500 (75%), two passes up to $4,500 each (45%), three passes up to $3,000 each (30%). Two passes take half of the cash that can be invested, which is under the ceiling, so the ceiling only binds when a slice would be larger than it. `max_order_usd`, the max loss per trade and the daily loss limit still apply. While split sizing is on, trader-risk uses that same ceiling as its position cap, so a trade sized at the ceiling passes the position check. `size.py --passes N` is the morning's pass count. Leave it out and the plan being sized counts as the one pass.
+
 ```bash
 python3 -m unittest discover -s tests -v
 ```

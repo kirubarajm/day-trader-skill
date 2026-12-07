@@ -63,6 +63,13 @@ If `trader/config.json` does not exist, copy `config.example.json` into
   (cash plus holdings in `trader/portfolio.json`, the same total trader-risk uses). No portfolio
   file yet: the config budget, which is what risk uses for a fresh account. A trade sized at
   the cap then passes the risk cap.
+- **split_sizing** (false, and a missing key stays off) and **max_single_position_pct** (a missing
+  key uses `max_position_pct`; the example sets it equal to that percent). With split sizing on,
+  N is the setups that passed the morning filter, capped at the trades still left today. Each
+  trade is the lesser of usable cash divided by N and the single-trade ceiling. Usable cash is
+  the cash after the buffer. Pass the count with `--passes N`. One pass with a 75% ceiling can
+  use up to 75% even when `max_position_pct` is 30. `max_order_usd` and the loss limits still apply.
+  trader-risk uses that same ceiling while the mode is on.
 - The day limits trader-risk enforces: **max_daily_loss_usd** (150), **max_trades_per_day** (3),
   **min_reward_risk** (1.0), **require_stop** (true), **no_entries_before** / **no_entries_after**
   ("09:45" / "15:30") and **flat_by** ("15:55"), all New York time.
@@ -82,7 +89,7 @@ of four limits, in dollars:
 | limit | shares |
 | --- | --- |
 | max loss | `max_loss_per_trade_usd` / risk a share (entry minus stop) |
-| position cap | min(budget, live account) x `max_position_pct` / entry |
+| position cap | min(budget, live account) x `max_position_pct` / entry. With `split_sizing` true: the lesser of usable cash / N and the `max_single_position_pct` ceiling |
 | max order | `max_order_usd` / entry |
 | cash | (budget minus the cash buffer) / entry, never more than the cash in `trader/portfolio.json` |
 

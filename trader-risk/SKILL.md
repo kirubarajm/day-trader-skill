@@ -66,7 +66,7 @@ batch that is fine order by order but breaks a limit together is caught.
 | short | a sell of more than you hold (`allow_short` false) |
 | blocked | (entries) the ticker is on the `blocked` list |
 | size | (entries) under `min_order_usd` or over `max_order_usd` |
-| position | (entries) the stock would be over `max_position_pct` of the account |
+| position | (entries) the stock would be over `max_position_pct` of the account. With `split_sizing` true the cap is `max_single_position_pct` (a missing key uses `max_position_pct`), the same ceiling trader-budget sizes against |
 | cash | (entries) the buy would leave less than the cash buffer, or need margin |
 | stop | (entries) no stop while `require_stop` is true (a bracket `stop_loss_stop_price`, or the order's plan stop); a stop on the wrong side of the entry |
 | loss | (entries) qty x (entry minus stop) over `max_loss_per_trade_usd` |

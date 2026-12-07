@@ -19,7 +19,8 @@ REEL_V1 = {"AAPL": 1250, "AXP": 1119, "GOOGL": 823, "KO": 708, "BAC": 600}
 PRICES = {"AAPL": 341.27, "AXP": 309.84, "GOOGL": 353.78, "KO": 90.11, "BAC": 53.96}
 # the contract's v2 config, key for key
 CONTRACT_CFG = {
-    "budget": 5000, "cash_buffer_pct": 10, "max_position_pct": 75, "max_order_usd": 4000, "min_order_usd": 5,
+    "budget": 5000, "cash_buffer_pct": 10, "max_position_pct": 75,
+    "split_sizing": False, "max_single_position_pct": 75, "max_order_usd": 4000, "min_order_usd": 5,
     "max_loss_per_trade_usd": 50, "max_daily_loss_usd": 150, "max_trades_per_day": 3, "max_orders_per_day": 10,
     "min_reward_risk": 1.0, "require_stop": True,
     "no_entries_before": "09:45", "no_entries_after": "15:30", "flat_by": "15:55",
@@ -558,6 +559,228 @@ class LiveAccountCap(unittest.TestCase):
             self.assertLessEqual(sizing["cost"], 98.44 * 0.30 + 0.005)
             self.assertEqual(sizing["bound_by"], "position cap")
             self.assertAlmostEqual(sizing["cap_basis"], 98.44, places=2)
+
+
+class SplitSizing(unittest.TestCase):
+    """Opt-in split of the morning's passing setups. No broker, no orders sent.
+
+    $10,000 budget, 10% cash buffer (usable $9,000), max_position_pct 30,
+    ceiling 75. A $100 share with $1 of risk, and the loss limits set wide,
+    so the position cap is what decides the size:
+      1 pass -> $7,500 (75 shares), 2 -> $4,500 (45), 3 -> $3,000 (30).
+    """
+
+    def rules(self, **over):
+        c = cfg(budget=10000, cash_buffer_pct=10, max_position_pct=30,
+                split_sizing=True, max_single_position_pct=75,
+                max_order_usd=100000, min_order_usd=5,
+                max_loss_per_trade_usd=100000, max_daily_loss_usd=100000,
+                max_trades_per_day=3, min_reward_risk=1.0, fractional=False)
+        c.update(over)
+        return c
+
+    def trade(self, symbol="AAA"):
+        return plan(symbol=symbol, entry=100.0, stop=99.0, target=101.0)
+
+    def sized(self, symbol="AAA", passes=1, **kw):
+        return size.size_trade(self.trade(symbol), self.rules(**kw), passes=passes, today=TODAY)
+
+    def test_off_by_default_matches_current_sizing(self):
+        current = size.size_trade(self.trade(), self.rules(split_sizing=False), passes=1, today=TODAY)
+        self.assertEqual((current["qty"], current["cost"], current["bound_by"]), (30, 3000.0, "position cap"))
+        self.assertFalse(current["split_sizing"])
+        self.assertIsNone(current["split_n"])
+        self.assertEqual(current["position_cap_pct"], 30)
+
+        missing = self.rules(split_sizing=False)
+        del missing["split_sizing"]
+        del missing["max_single_position_pct"]
+        bare = size.size_trade(self.trade(), missing, passes=3, entries_today=0, today=TODAY)
+        self.assertEqual((bare["qty"], bare["cost"], bare["split_n"]), (current["qty"], current["cost"], None))
+
+        word = size.size_trade(self.trade(), self.rules(split_sizing="false"), passes=1, today=TODAY)
+        self.assertEqual(word["qty"], current["qty"])
+        self.assertFalse(word["split_sizing"])
+
+        # The ceiling is ignored until the mode is on, and a missing ceiling
+        # stays at max_position_pct so one pass does not get larger.
+        same = size.size_trade(self.trade(), self.rules(max_single_position_pct=None), passes=1, today=TODAY)
+        self.assertEqual(same["qty"], 30)
+        self.assertEqual(same["position_cap_pct"], 30)
+        dropped = self.rules()
+        del dropped["max_single_position_pct"]
+        self.assertEqual(size.size_trade(self.trade(), dropped, passes=1, today=TODAY)["qty"], 30)
+
+    def test_one_two_and_three_passes_at_a_75_ceiling(self):
+        expect = {1: (75, 7500.0), 2: (45, 4500.0), 3: (30, 3000.0)}
+        for n, (qty, cost) in expect.items():
+            s = self.sized(passes=n)
+            self.assertEqual((s["split_n"], s["qty"], s["cost"], s["bound_by"]),
+                             (n, qty, cost, "position cap"), n)
+            self.assertEqual(s["position_cap_pct"], 75)
+            self.assertLessEqual(s["cost"], s["cash_available"] / n + 0.001)
+            cap_usd = [l for l in s["limits"] if l["name"] == "position cap"][0]["usd"]
+            self.assertAlmostEqual(cap_usd, cost, places=2)
+
+    def test_risk_passes_every_split_sized_trade_at_the_cap(self):
+        check = load("trader-risk", "check")
+        now = check.parse_now(NOW)
+        c = self.rules()
+        for n in (1, 2, 3):
+            orders = []
+            names = ("AAA", "BBB", "CCC")
+            for i in range(n):
+                s = size.size_trade(self.trade(names[i]), c, passes=n, today=TODAY)
+                orders.append(size.bracket_order(s))
+            res = check.check(orders, c, now=now)
+            self.assertEqual([r["verdict"] for r in res["results"]], ["PASS"] * n, res["results"])
+            for r in res["results"]:
+                self.assertNotIn("position:", " ".join(r["reasons"]))
+            self.assertGreaterEqual(res["cash_after"], c["budget"] * c["cash_buffer_pct"] / 100.0 - 0.02)
+
+        # The ceiling is the risk cap too. One share past it is blocked, and
+        # the same 75-share order is blocked while split sizing is off.
+        over = size.bracket_order(size.size_trade(self.trade(), c, passes=1, today=TODAY))
+        over["qty"] = "76"
+        blocked = check.check([over], c, now=now)
+        self.assertIn("position:", " ".join(blocked["results"][0]["reasons"]))
+        at_ceiling = size.bracket_order(size.size_trade(self.trade(), c, passes=1, today=TODAY))
+        off = check.check([at_ceiling], self.rules(split_sizing=False), now=now)
+        self.assertIn("position:", " ".join(off["results"][0]["reasons"]))
+        self.assertEqual(check.position_limit_pct(c), 75)
+        self.assertEqual(check.position_limit_pct(self.rules(split_sizing=False)), 30)
+        self.assertEqual(check.position_limit_pct({"budget": 10000, "max_position_pct": 30}), 30)
+
+    def test_remaining_trades_cash_buffer_and_max_order(self):
+        c = self.rules()
+        capped = size.size_trade(self.trade(), c, passes=5, entries_today=0, today=TODAY)
+        self.assertEqual((capped["split_n"], capped["qty"]), (3, 30))
+        two_left = size.size_trade(self.trade(), c, passes=5, entries_today=1, today=TODAY)
+        self.assertEqual((two_left["split_n"], two_left["qty"]), (2, 45))
+        one_left = size.size_trade(self.trade(), c, passes=5, entries_today=2, today=TODAY)
+        self.assertEqual((one_left["split_n"], one_left["qty"]), (1, 75))
+        full = size.size_trade(self.trade(), c, passes=4, entries_today=3, today=TODAY)
+        self.assertEqual(full["split_n"], 1)
+
+        check = load("trader-risk", "check")
+        now = check.parse_now(NOW)
+        state = {"orders": [
+            {"symbol": "A", "side": "buy", "status": "placed", "date": TODAY, "kind": "entry", "max_loss": 1},
+            {"symbol": "B", "side": "buy", "status": "placed", "date": TODAY, "kind": "entry", "max_loss": 1},
+            {"symbol": "C", "side": "buy", "status": "placed", "date": TODAY, "kind": "entry", "max_loss": 1},
+        ]}
+        blocked = check.check([size.bracket_order(full)], c, state=state, now=now)
+        self.assertIn("trades:", " ".join(blocked["results"][0]["reasons"]))
+
+        wide_buffer = self.rules(cash_buffer_pct=40)
+        buffered = size.size_trade(self.trade(), wide_buffer, passes=1, today=TODAY)
+        self.assertEqual((buffered["qty"], buffered["cost"], buffered["cash_available"]), (60, 6000.0, 6000.0))
+        self.assertEqual(buffered["bound_by"], "position cap")
+        passed = check.check([size.bracket_order(buffered)], wide_buffer, now=now)
+        self.assertEqual(passed["results"][0]["verdict"], "PASS", passed["results"][0]["reasons"])
+        self.assertGreaterEqual(passed["cash_after"], 4000 - 0.02)
+
+        capped_order = self.rules(max_order_usd=1000)
+        small = size.size_trade(self.trade(), capped_order, passes=1, today=TODAY)
+        self.assertEqual((small["bound_by"], small["qty"], small["cost"]), ("max order", 10, 1000.0))
+        passed = check.check([size.bracket_order(small)], capped_order, now=now)
+        self.assertEqual(passed["results"][0]["verdict"], "PASS", passed["results"][0]["reasons"])
+        too_big = size.bracket_order(small)
+        too_big["qty"] = "11"
+        self.assertIn("max order", " ".join(check.check([too_big], capped_order, now=now)["results"][0]["reasons"]))
+
+    def test_loss_limits_still_apply(self):
+        check = load("trader-risk", "check")
+        now = check.parse_now(NOW)
+        c = self.rules(max_loss_per_trade_usd=50, max_daily_loss_usd=80)
+        s = size.size_trade(self.trade(), c, passes=1, today=TODAY)
+        self.assertEqual((s["bound_by"], s["qty"], s["max_loss"]), ("max loss", 50, 50.0))
+        self.assertLess(s["cost"], 7500)
+        first = check.check([size.bracket_order(s)], c, now=now)
+        self.assertEqual(first["results"][0]["verdict"], "PASS", first["results"][0]["reasons"])
+        second = size.bracket_order(size.size_trade(self.trade("BBB"), c, passes=1, today=TODAY))
+        both = check.check([size.bracket_order(s), second], c, now=now)
+        self.assertEqual([r["verdict"] for r in both["results"]], ["PASS", "BLOCK"])
+        self.assertIn("daily loss", " ".join(both["results"][1]["reasons"]))
+
+    def test_live_account_ceiling_still_passes_risk(self):
+        check = load("trader-risk", "check")
+        now = check.parse_now(NOW)
+        c = self.rules(budget=99.28, fractional=True, max_order_usd=100000)
+        p = plan(symbol="EXP", entry=10.0, stop=9.99, target=10.01)
+        live = size.size_trade(p, c, account_value=98.44, cash=98.44, passes=1, today=TODAY)
+        self.assertAlmostEqual(live["cap_basis"], 98.44, places=2)
+        self.assertLessEqual(live["cost"], 98.44 * 0.75 + 0.005)
+        self.assertGreater(live["cost"], 98.44 * 0.30)
+        portfolio = {"cash": 98.44, "positions": []}
+        passed = check.check([size.bracket_order(live)], c, portfolio=portfolio, now=now)
+        self.assertEqual(passed["results"][0]["verdict"], "PASS", passed["results"][0]["reasons"])
+
+        bare = size.size_trade(p, c, passes=1, today=TODAY)
+        self.assertGreater(bare["cost"], 98.44 * 0.75 + 0.005)
+        blocked = check.check([size.bracket_order(bare)], c, portfolio=portfolio, now=now)
+        self.assertIn("position:", " ".join(blocked["results"][0]["reasons"]))
+
+        held = size.size_trade(p, c, account_value=98.44, cash=88.44, held_value=10.0, passes=1, today=TODAY)
+        self.assertLessEqual(held["cost"] + 10.0, 98.44 * 0.75 + 0.005)
+        book = {"cash": 88.44, "positions": [
+            {"ticker": "EXP", "shares": 1, "lots": [{"date": TODAY, "shares": 1, "cost": 10.0}]}]}
+        res = check.check([size.bracket_order(held)], c, portfolio=book, prices={"EXP": 10.0}, now=now)
+        self.assertEqual(res["results"][0]["verdict"], "PASS", res["results"][0]["reasons"])
+
+    def test_entries_already_placed_are_not_double_counted(self):
+        state = {"orders": [
+            {"symbol": "OLD", "side": "buy", "status": "placed", "date": TODAY, "kind": "entry"},
+            {"symbol": "OLD", "side": "buy", "status": "filled", "date": TODAY, "kind": "entry"},
+            {"symbol": "NEW", "side": "buy", "status": "filled", "date": TODAY},
+            {"symbol": "OUT", "side": "sell", "status": "filled", "date": TODAY, "kind": "exit"},
+            {"symbol": "YDAY", "side": "buy", "status": "placed", "date": "2026-10-16", "kind": "entry"},
+        ]}
+        self.assertEqual(size.entries_placed(state, TODAY), 2)
+        self.assertEqual(size.split_slots(self.rules(), passes=5, entries_today=2), 1)
+        self.assertIsNone(size.split_slots(self.rules(split_sizing=False), passes=5, entries_today=0))
+
+    def test_cli_reads_passes_the_log_and_the_live_account(self):
+        check = load("trader-risk", "check")
+        c = self.rules()
+        p = self.trade("AAA")
+        with tempfile.TemporaryDirectory() as d:
+            cfg_path = os.path.join(d, "config.json")
+            plan_path = os.path.join(d, "plan.json")
+            state_path = os.path.join(d, "broker.json")
+            pf_path = os.path.join(d, "portfolio.json")
+            with open(cfg_path, "w") as fh:
+                json.dump(c, fh)
+            with open(plan_path, "w") as fh:
+                json.dump(p, fh)
+            with open(state_path, "w") as fh:
+                json.dump({"orders": [
+                    {"symbol": "OLD", "side": "buy", "status": "placed", "date": TODAY,
+                     "kind": "entry", "max_loss": 10},
+                    {"symbol": "OLD", "side": "buy", "status": "filled", "date": TODAY,
+                     "kind": "entry", "max_loss": 10},
+                ]}, fh)
+            code, text, err = run(["--plan", plan_path, "--config", cfg_path,
+                                   "--portfolio", os.path.join(d, "none"), "--state", state_path,
+                                   "--passes", "5", "--now", NOW, "--json"])
+            self.assertEqual(code, 0, err)
+            sizing = json.loads(text)["sizing"]
+            self.assertEqual((sizing["split_n"], sizing["qty"], sizing["cost"]), (2, 45, 4500.0))
+            self.assertIn("1 of 2", text)
+
+            with open(pf_path, "w") as fh:
+                json.dump({"cash": 8000, "positions": []}, fh)
+            code, text, err = run(["--plan", plan_path, "--config", cfg_path, "--portfolio", pf_path,
+                                   "--state", os.path.join(d, "empty.json"), "--passes", "1",
+                                   "--now", NOW, "--json"])
+            self.assertEqual(code, 0, err)
+            out = json.loads(text)
+            self.assertEqual((out["sizing"]["split_n"], out["sizing"]["qty"], out["sizing"]["cost"]),
+                             (1, 60, 6000.0))
+            self.assertAlmostEqual(out["sizing"]["cap_basis"], 8000, places=2)
+            res = check.check(out["orders"], c, portfolio={"cash": 8000, "positions": []},
+                              now=check.parse_now(NOW))
+            self.assertEqual(res["results"][0]["verdict"], "PASS", res["results"][0]["reasons"])
 
 
 if __name__ == "__main__":

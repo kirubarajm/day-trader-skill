@@ -12,6 +12,7 @@ checks the order and trader-broker asks you yes or no.
     python3 size.py --limit                          # a limit order at the plan's entry
     python3 size.py --limit 364.00 --write           # a limit order at 364.00
     python3 size.py --now "2026-10-19 10:15" --json  # pin the clock (New York time)
+    python3 size.py --passes 2                       # split sizing: 2 setups passed this morning
 
 How many shares. Whole shares unless "fractional" is true (a missing key
 counts as false). The share count is the floor of the smallest of:
@@ -23,6 +24,14 @@ counts as false). The share count is the floor of the smallest of:
                    (75, 30, or anything else), a trade sized at that cap
                    fits the risk cap. No portfolio yet: the config budget,
                    which is what risk uses for a fresh account.
+                   With "split_sizing": true the cap for each trade is the
+                   lesser of usable cash divided by N and the single-trade
+                   ceiling. N is how many setups passed the morning filter,
+                   and it is not more than the trades still left today.
+                   Usable cash is the cash limit below. The ceiling is
+                   max_single_position_pct of the same account total (a
+                   missing key uses max_position_pct). trader-risk applies
+                   that same ceiling, so a trade sized at it still passes.
     max order      max_order_usd / entry
     cash           (budget minus the cash buffer) / entry
                    (and no more than the cash in trader/portfolio.json, if you have one)
@@ -76,6 +85,8 @@ DEFAULTS = {
     "budget": None,
     "cash_buffer_pct": 10,
     "max_position_pct": 75,
+    "split_sizing": False,
+    "max_single_position_pct": None,
     "max_order_usd": 4000,
     "min_order_usd": 5,
     "max_loss_per_trade_usd": 50,
@@ -375,8 +386,80 @@ def money(x):
 
 # ---------------------------------------------------------------- plan mode (the default)
 
+def _flag(v):
+    """True for a JSON true or a yes-like string. A missing key is false."""
+    if isinstance(v, str):
+        return v.strip().lower() in ("1", "true", "yes", "on")
+    return bool(v)
+
+
+def split_slots(cfg, passes=None, entries_today=0):
+    """How many morning passes share the cash, or None when split sizing is off.
+
+    N is the setups that passed the filter, capped at the trades still left
+    today (max_trades_per_day minus entries already placed). A max of 0 or a
+    missing max means no daily cap, the same as trader-risk. A missing or
+    non-positive pass count is 1: the plan being sized is the one pass.
+    When the day is already full, N stays 1 so the math still runs; trader-risk
+    blocks that extra entry on the trade limit."""
+    c = cfg or {}
+    if not _flag(c.get("split_sizing")):
+        return None
+    n = _f(passes)
+    if n is None or n < 1:
+        n = 1
+    else:
+        n = int(math.floor(n + EPS))
+    cap_t = _f(c.get("max_trades_per_day"))
+    cap_t = int(math.floor(cap_t + EPS)) if cap_t and cap_t > 0 else 0
+    if cap_t:
+        done = _f(entries_today) or 0.0
+        if done < 0:
+            done = 0.0
+        remaining = cap_t - int(math.floor(done + EPS))
+        if remaining < 1:
+            remaining = 1
+        n = min(n, remaining)
+    return max(int(n), 1)
+
+
+def entries_placed(state, today):
+    """Entries already placed or filled today, counted the way trader-risk counts them.
+
+    A fill written next to its placed line for the same symbol and side is not
+    a second entry. A filled record with no placed line still counts."""
+    rows = []
+    for rec in (state or {}).get("orders", []):
+        day = str(rec.get("date") or str(rec.get("at", ""))[:10])
+        if day == today:
+            rows.append(rec)
+    placed = [r for r in rows if r.get("status") == "placed"]
+    seen = set()
+    counted = []
+    for r in placed:
+        counted.append(r)
+        seen.add((str(r.get("symbol", "")).upper(), str(r.get("side", "")).lower()))
+    for r in rows:
+        if r.get("status") != "filled":
+            continue
+        key = (str(r.get("symbol", "")).upper(), str(r.get("side", "")).lower())
+        if key in seen:
+            continue
+        counted.append(r)
+        seen.add(key)
+    n = 0
+    for r in counted:
+        kind = r.get("kind")
+        if kind:
+            if kind == "entry":
+                n += 1
+        elif str(r.get("side", "")).lower() == "buy":
+            n += 1
+    return n
+
+
 def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=None,
-               account_value=None, held_value=None):
+               account_value=None, held_value=None, passes=None, entries_today=0):
     """Pure function: one plan + your rules -> the sizing (a dict). qty may be 0.
 
     limit          the limit price for a limit order (None = market)
@@ -386,7 +469,10 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
     account_value  live account total trader-risk uses (cash plus holdings). The position cap
                    is max_position_pct of min(budget, this). None: cap against the budget.
     held_value     market value already held in this symbol, subtracted from the position cap
-                   so a new order at the cap still fits (risk checks held plus the new order)"""
+                   so a new order at the cap still fits (risk checks held plus the new order)
+    passes         setups that passed the morning filter. Used only when split_sizing is on.
+                   None counts as one pass (this plan).
+    entries_today  entries already placed today. Split sizing caps passes at the trades left."""
     c = dict(DEFAULTS)
     c.update(cfg or {})
     if not isinstance(plan, dict):
@@ -461,21 +547,48 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
         limits.append({"name": "max loss", "usd": max_loss, "per": risk,
                        "shares": shares_for(max_loss, risk, fractional),
                        "how": "%s max loss / %s risk a share" % (money(max_loss), _price(risk))})
-    cap_pct = _f(c.get("max_position_pct"))
-    if cap_pct:
-        raw = cap_basis * cap_pct / 100.0
-        # Floor to the cent when the live account is under the budget. Rounding
-        # up can put the order a fraction of a cent over the line risk draws
-        # (it blocks only above the cap plus half a cent).
-        cap = math.floor(raw * 100 + EPS) / 100.0 if cap_from_account else round(raw, 2)
-        if held > 0:
-            cap = max(0.0, round(cap - held, 2))
-        of = ("%s live account" % money(cap_basis)) if cap_from_account else money(cap_basis)
-        if held > 0:
-            how = "%s%% of %s minus %s already held = %s / %s" % (
-                _num(cap_pct), of, money(held), money(cap), _price(ref))
+    n_split = split_slots(c, passes, entries_today)
+    if n_split:
+        # The ceiling is the new key. Missing, zero, or not a number keeps
+        # max_position_pct, so one pass does not get larger unless it is set.
+        cap_pct = _f(c.get("max_single_position_pct"))
+        if not cap_pct or cap_pct <= 0:
+            cap_pct = _f(c.get("max_position_pct"))
+    else:
+        cap_pct = _f(c.get("max_position_pct"))
+    if cap_pct or n_split:
+        ceiling = None
+        if cap_pct:
+            raw = cap_basis * float(cap_pct) / 100.0
+            # Floor to the cent when the live account is under the budget. Rounding
+            # up can put the order a fraction of a cent over the line risk draws
+            # (it blocks only above the cap plus half a cent).
+            ceiling = math.floor(raw * 100 + EPS) / 100.0 if cap_from_account else round(raw, 2)
+            if held > 0:
+                ceiling = max(0.0, round(ceiling - held, 2))
+        if n_split:
+            # min(usable cash / N, single-trade ceiling). Floor the slice so N
+            # orders cannot spend a cent past the cash that clears the buffer.
+            slot = math.floor((available / float(n_split)) * 100 + EPS) / 100.0
+            cap = slot if ceiling is None else min(ceiling, slot)
+            of = ("%s live account" % money(cap_basis)) if cap_from_account else money(cap_basis)
+            ceil_txt = money(ceiling) if ceiling is not None else "none"
+            if held > 0:
+                how = "usable %s / %d = %s, ceiling %s%% of %s minus %s held (%s), so %s / %s" % (
+                    money(available), n_split, money(slot), _num(cap_pct or 0), of, money(held),
+                    ceil_txt, money(cap), _price(ref))
+            else:
+                how = "usable %s / %d = %s, ceiling %s%% of %s = %s, so %s / %s" % (
+                    money(available), n_split, money(slot), _num(cap_pct or 0), of, ceil_txt,
+                    money(cap), _price(ref))
         else:
-            how = "%s%% of %s = %s / %s" % (_num(cap_pct), of, money(cap), _price(ref))
+            cap = ceiling
+            of = ("%s live account" % money(cap_basis)) if cap_from_account else money(cap_basis)
+            if held > 0:
+                how = "%s%% of %s minus %s already held = %s / %s" % (
+                    _num(cap_pct), of, money(held), money(cap), _price(ref))
+            else:
+                how = "%s%% of %s = %s / %s" % (_num(cap_pct), of, money(cap), _price(ref))
         limits.append({"name": "position cap", "usd": cap, "per": ref, "shares": shares_for(cap, ref, fractional),
                        "how": how})
     max_order = _f(c.get("max_order_usd"))
@@ -525,6 +638,8 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
         "stop_label": plan.get("stop_label", ""), "target_label": plan.get("target_label", ""),
         "budget": budget, "cap_basis": round(float(cap_basis), 2),
         "account_value": None if account_value is None else round(float(account_value), 2),
+        "split_sizing": bool(n_split), "split_n": n_split,
+        "position_cap_pct": float(cap_pct) if cap_pct else None,
         "cash_buffer_pct": buf_pct, "cash_buffer": cash_buffer, "cash_available": available,
         "max_loss_per_trade_usd": max_loss, "limits": limits, "qty": qty, "bound_by": bound[0],
         "cost": cost, "max_loss": loss, "flat_by": plan.get("flat_by") or c.get("flat_by"),
@@ -583,6 +698,10 @@ def plan_report(s, order, notes=()):
     lines.append("Sized at %s (%s). Risk %s a share (entry %s minus stop %s). Reward:risk %.2f."
                  % (_price(s["entry"]), src, _price(s["risk_per_share"]), _price(s["entry"]), _price(s["stop"]),
                     s["reward_risk"]))
+    if s.get("split_n"):
+        n = s["split_n"]
+        lines.append("Split sizing: this trade is 1 of %d. Each gets usable cash divided by %d, "
+                     "and no more than the single-trade ceiling." % (n, n))
     lines.append("")
     whole_limits = all(_is_whole(l["shares"]) for l in s["limits"])
     if whole_limits:
@@ -957,10 +1076,16 @@ def run_plan(a, cfg):
             cash = _f(pf.get("cash"))
             equity, values = account_equity(pf, price_map)
             held = values.get(sym, 0.0) if sym else 0.0
-    s = size_trade(plan, cfg, a.budget, limit, price, cash, today, equity, held)
+    entries = 0
+    if _flag(cfg.get("split_sizing")) and a.state and os.path.exists(a.state):
+        entries = entries_placed(read_json(a.state, "broker state"), today)
+    s = size_trade(plan, cfg, a.budget, limit, price, cash, today, equity, held, a.passes, entries)
     if s.get("account_value") is not None and s["cap_basis"] < s["budget"] - 0.005:
         notes.append("Position cap uses the live account %s, under the %s budget, so a trade at the cap "
                      "stays inside trader-risk." % (money(s["cap_basis"]), money(s["budget"])))
+    if s.get("split_n"):
+        notes.append("Split sizing: this trade is 1 of %d. Usable cash is divided by that many, "
+                     "and each trade stays under the single-trade ceiling." % s["split_n"])
     order = bracket_order(s)
     if order and a.write:
         src = "trader/plan.json (%s %s %s)" % (s["symbol"], s["setup"] or "plan", s["date"] or today)
@@ -1010,6 +1135,10 @@ def main(argv=None):
     ap.add_argument("--prices", help="prices JSON (default trader/prices.json if it exists)")
     ap.add_argument("--portfolio", default="trader/portfolio.json",
                     help="your account; its cash caps the size if it exists")
+    ap.add_argument("--passes", type=int,
+                    help="setups that passed the morning filter (only with split_sizing)")
+    ap.add_argument("--state", default="trader/state/broker.json",
+                    help="broker log; entries already placed today shrink the split")
     ap.add_argument("--now", help="pretend it is this New York time, e.g. \"2026-10-19 10:15\"")
     ap.add_argument("--write", nargs="?", const="trader/orders.json", metavar="PATH",
                     help="write the proposed order (default trader/orders.json)")

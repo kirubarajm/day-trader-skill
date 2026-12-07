@@ -302,6 +302,72 @@ class Flow(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertNotIn("Traceback", err)
 
+    def test_flatten_uses_the_filled_symbols_plan(self):
+        os.makedirs(os.path.join(self.d, "plans"))
+        shared = os.path.join(self.d, "plan.json")
+        with open(shared, "w") as fh:
+            json.dump({"symbol": "MA", "flat_by": "12:00", "status": "proposed"}, fh)
+        with open(os.path.join(self.d, "plans", "TSLA.json"), "w") as fh:
+            json.dump({"symbol": "TSLA", "flat_by": "15:40", "status": "live"}, fh)
+        with open(os.path.join(self.d, "plans", "MA.json"), "w") as fh:
+            json.dump({"symbol": "MA", "flat_by": "12:00", "status": "stale",
+                       "stale_reason": "never ordered"}, fh)
+        code, text, err = run(["flatten", "--symbol", "TSLA", "--qty", "1", "--orders", self.orders,
+                               "--portfolio", self.none, "--plan", shared, "--config", self.cfg, "--now", NOW])
+        self.assertEqual(code, 0, err)
+        self.assertIn("flat by 15:40", text)
+        self.assertNotIn("flat by 12:00", text)
+
+    def test_a_sell_fill_syncs_the_log_and_the_portfolio(self):
+        snap = os.path.join(self.d, "snapshot.json")
+        plan = os.path.join(self.d, "plan.json")
+        os.makedirs(os.path.join(self.d, "plans"))
+        with open(plan, "w") as fh:
+            json.dump({"symbol": "MA", "status": "proposed", "stop": 400, "target": 420,
+                       "flat_by": "15:55", "entry": 410, "date": TODAY}, fh)
+        with open(os.path.join(self.d, "plans", "TSLA.json"), "w") as fh:
+            json.dump({"symbol": "TSLA", "status": "proposed", "stop": 9, "target": 12,
+                       "flat_by": "15:55", "entry": 10, "date": TODAY}, fh)
+        with open(os.path.join(self.d, "plans", "MA.json"), "w") as fh:
+            json.dump({"symbol": "MA", "status": "stale", "stale_reason": "never ordered",
+                       "stop": 400, "target": 420}, fh)
+        with open(snap, "w") as fh:
+            json.dump({
+                "cash": 105.5,
+                "buying_power": 105.5,
+                "positions": [],
+                "orders": [
+                    {"id": "b1", "symbol": "TSLA", "side": "buy", "state": "filled",
+                     "quantity": "1", "average_price": "10.00"},
+                    {"id": "s1", "symbol": "TSLA", "side": "sell", "state": "filled",
+                     "quantity": "1", "average_price": "9.00", "realized_loss": 1.0},
+                ],
+            }, fh)
+        code, _, err = run(["fill", "--symbol", "TSLA", "--side", "sell", "--qty", "1", "--price", "9",
+                            "--date", TODAY, "--now", NOW, "--portfolio", self.pf, "--config", self.cfg,
+                            "--state", self.state, "--broker", snap, "--plan", plan])
+        self.assertEqual(code, 0, err)
+        fills = [r for r in self.state_doc()["orders"] if r["status"] == "filled"]
+        self.assertEqual(sorted((r["symbol"], r["side"]) for r in fills), [("TSLA", "buy"), ("TSLA", "sell")])
+        sell = [r for r in fills if r["side"] == "sell"][0]
+        self.assertEqual((sell["realized_loss"], sell["kind"]), (1.0, "exit"))
+        with open(self.pf) as fh:
+            pf = json.load(fh)
+        self.assertEqual((pf["cash"], pf["positions"]), (105.5, []))
+        with open(os.path.join(self.d, "plans", "TSLA.json")) as fh:
+            self.assertEqual(json.load(fh)["status"], "closed")
+        with open(os.path.join(self.d, "plans", "MA.json")) as fh:
+            self.assertEqual(json.load(fh)["status"], "stale")
+        res = check.check(
+            [{"symbol": "NVDA", "side": "buy", "qty": "1", "type": "market", "time_in_force": "day",
+              "plan": {"entry": 10, "stop": 9, "target": 11}}],
+            {"budget": 5000, "max_trades_per_day": 3, "max_daily_loss_usd": 150, "max_loss_per_trade_usd": 50,
+             "min_reward_risk": 1, "require_stop": True, "max_position_pct": 30, "cash_buffer_pct": 0,
+             "no_entries_before": "09:45", "no_entries_after": "15:30", "fractional": True},
+            portfolio=pf, state=self.state_doc(), now=check.parse_now(NOW))
+        self.assertEqual(res["today"]["entries_placed"], 1)
+        self.assertEqual(res["today"]["loss_at_risk"], 1.0)
+
 
 class FractionalTickets(unittest.TestCase):
     def order(self, **over):

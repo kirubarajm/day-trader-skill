@@ -264,6 +264,31 @@ class Cli(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("no time left to hold it", err)
 
+    def test_each_symbol_keeps_its_plan_and_an_unordered_plan_goes_stale(self):
+        code, _, err = self.plan("--symbol", "MA", "--entry", "500", "--stop", "price:490",
+                                 "--target", "1R", "--date", "2026-10-19", "--write")
+        self.assertEqual(code, 0, err)
+        code, _, err = self.plan("--symbol", "TSLA", "--entry", "364.18", "--or-high", "362.18",
+                                 "--or-low", "354.47", "--target", "1R", "--date", "2026-10-19", "--write")
+        self.assertEqual(code, 0, err)
+        with open(os.path.join("trader", "plans", "MA.json")) as fh:
+            ma = json.load(fh)
+        with open(os.path.join("trader", "plans", "TSLA.json")) as fh:
+            tsla = json.load(fh)
+        self.assertEqual(ma["status"], "stale")
+        self.assertEqual(ma["stale_reason"], "never ordered")
+        self.assertEqual(ma["stop"], 490)
+        self.assertEqual((tsla["status"], tsla["symbol"]), ("proposed", "TSLA"))
+        self.assertEqual(self.read_plan()["symbol"], "TSLA")
+        code, text, _ = run(exitp, ["show", "--symbol", "MA", "--now", "2026-10-19 10:20"])
+        self.assertEqual(code, 0)
+        self.assertIn("stale", text)
+        self.assertIn("not a live position", text)
+        code, text, _ = run(exitp, ["show", "--symbol", "TSLA", "--now", "2026-10-19 10:20"])
+        self.assertEqual(code, 0)
+        self.assertIn("TSLA", text)
+        self.assertNotIn("stale", text.lower())
+
     def test_show_without_a_plan(self):
         code, text, _ = run(exitp, ["show"])
         self.assertEqual(code, 1)

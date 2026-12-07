@@ -121,6 +121,9 @@ class Check(unittest.TestCase):
         with open(plan, "w") as fh:
             json.dump({"created_by": "trader-exit", "symbol": "AAPL"}, fh)
         self.assertEqual(sorted(news.watch_from_files("/nonexistent.json", wl, plan)), ["AAPL", "KO"])
+        with open(plan, "w") as fh:
+            json.dump({"symbol": "AAPL", "status": "stale", "stale_reason": "never ordered"}, fh)
+        self.assertEqual(list(news.watch_from_files("/nonexistent.json", "/nonexistent.json", plan)), [])
         args = list(self.base)
         args[args.index("--watchlist") + 1] = wl
         code, out, err = run(["--json", "--dry-run", "--hours", "24"] + args)

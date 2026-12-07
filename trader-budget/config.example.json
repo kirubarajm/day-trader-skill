@@ -21,5 +21,6 @@
   "allow_margin": false,
   "allow_short": false,
   "pdt_guard": false,
+  "max_confirm": 200,
   "sec_user_agent": "Your Name you@example.com"
 }

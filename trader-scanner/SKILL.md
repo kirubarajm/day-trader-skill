@@ -36,7 +36,7 @@ python3 "${CLAUDE_SKILL_DIR}/scan.py" orb --watchlist trader/watchlist.json --js
 ```
 
 Flags: `--min-price 5` and `--min-volume` (daily 1,000,000, orb 0),
-`--or-minutes 15`, `--max-confirm 200` (orb stage 2),
+`--or-minutes 15`, `--max-confirm` (orb stage 2; default is config `max_confirm`, or 200 when that key is absent; 0 checks all),
 `--now "2026-10-19 10:15"` (New York time) to pin the clock, `--offline PATH`
 to read saved Yahoo files, `--no-write`, `--show N`, `--json`. Exit code 0
 when the scan found something, 1 when it found nothing or could not run (the
@@ -48,7 +48,7 @@ reason is one plain line).
 | --- | --- |
 | `trader/universe.txt` | written by `universe`: one `SYMBOL\|Name` a line, read by `daily` and `orb` |
 | `trader/watchlist.json` | written by `daily` and `orb`: `mode`, `as_of`, `universe`, `scanned`, `failed`, `hits[]`. trader-news and trader-entry read `hits[].symbol` |
-| `trader/config.json` | read by `orb`: `no_entries_after` (default 15:30) |
+| `trader/config.json` | read by `orb`: `no_entries_after` (default 15:30) and `max_confirm` (default 200 when the key is absent) |
 
 ## The universe
 
@@ -112,9 +112,10 @@ to CLOSE above the range high, at that bar's close time.
 2. Stage 2, each candidate: the v8 chart with real highs and lows, one
    request each. Range high = the highest high of the range bars, range low =
    the lowest low. On a strong morning most charts are candidates, so stage 2
-   checks at most `--max-confirm` (200) of them, the most traded first (price
+   checks at most `max_confirm` of them (config key, default 200 when the key
+   is absent; `--max-confirm` overrides), the most traded first (price
    times volume so far), and prints PARTIAL with the count it skipped.
-   `--max-confirm 0` checks them all.
+   `max_confirm` 0, or `--max-confirm 0`, checks them all.
 
 Timing, live on Tue Oct 20 2026 (a strong morning): 100 liquid names at
 10:01 AM took 35 seconds (5 spark requests, 70 v8 charts, 51 of 91 usable

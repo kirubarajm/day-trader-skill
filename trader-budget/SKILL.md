@@ -57,8 +57,12 @@ If `trader/config.json` does not exist, copy `config.example.json` into
 - **budget**: how much money this is for. Only money they can afford to lose.
 - **cash_buffer_pct**: how much always stays in cash (default 10).
 - **max_loss_per_trade_usd**: the most one trade may lose if the stop fills at the stop (default 50).
-- **max_position_pct**, **max_order_usd**, **min_order_usd**: the biggest position (75% of the
-  budget), the biggest order ($4,000) and the smallest order ($5).
+- **max_position_pct**, **max_order_usd**, **min_order_usd**: the biggest position (the example
+  is 75% of the budget; any percent works the same way), the biggest order ($4,000) and the smallest order ($5).
+  The position cap is that percent of the smaller of the config budget and the live account
+  (cash plus holdings in `trader/portfolio.json`, the same total trader-risk uses). No portfolio
+  file yet: the config budget, which is what risk uses for a fresh account. A trade sized at
+  the cap then passes the risk cap.
 - The day limits trader-risk enforces: **max_daily_loss_usd** (150), **max_trades_per_day** (3),
   **min_reward_risk** (1.0), **require_stop** (true), **no_entries_before** / **no_entries_after**
   ("09:45" / "15:30") and **flat_by** ("15:55"), all New York time.
@@ -78,7 +82,7 @@ of four limits, in dollars:
 | limit | shares |
 | --- | --- |
 | max loss | `max_loss_per_trade_usd` / risk a share (entry minus stop) |
-| position cap | budget x `max_position_pct` / entry |
+| position cap | min(budget, live account) x `max_position_pct` / entry |
 | max order | `max_order_usd` / entry |
 | cash | (budget minus the cash buffer) / entry, never more than the cash in `trader/portfolio.json` |
 

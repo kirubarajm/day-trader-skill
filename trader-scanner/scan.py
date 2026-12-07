@@ -44,9 +44,11 @@ orb       Opening-range breakouts, 5-minute bars. The range is the first
           close of the range (a necessary condition). Stage 2: each candidate's
           v8 chart (real highs and lows): range high = the highest high of the
           range bars, a hit = the first completed bar to CLOSE above it, at that
-          bar's close time. Stage 2 fetches at most --max-confirm (200) charts,
-          the most traded candidates first (price x volume so far), and says
-          so when it stops short. A chart is usable only when every 5-minute
+          bar's close time. Stage 2 fetches at most max_confirm charts (the
+          config key, default 200 when the key is absent; --max-confirm
+          overrides; 0 checks every candidate), the most traded first
+          (price x volume so far), and says so when it stops short. A chart
+          is usable only when every 5-minute
           bar from 9:30 to the cutoff is there (a missing bar is a halt or no
           trades). Floors: --min-price 5 (last close), --min-volume 0.
 
@@ -822,6 +824,27 @@ def read_config(path):
     return cfg if isinstance(cfg, dict) else {}
 
 
+def resolve_max_confirm(cli, cfg):
+    """How many stage-2 charts to confirm.
+
+    The command flag wins. Otherwise the config key max_confirm. When that
+    key is missing, 200, which is what the scanner did before the key existed.
+    0 means check every candidate."""
+    if cli is not None:
+        return int(cli)
+    if not isinstance(cfg, dict) or "max_confirm" not in cfg or cfg.get("max_confirm") in (None, ""):
+        return MAX_CONFIRM
+    raw = cfg.get("max_confirm")
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        raise ScanError("max_confirm in the config must be a whole number "
+                        "(200 is the default; 0 checks every candidate), got %r" % raw)
+    if n < 0:
+        raise ScanError("max_confirm must be 0 or more, got %s" % n)
+    return n
+
+
 def write_json(path, doc):
     d = os.path.dirname(path)
     if d:
@@ -944,6 +967,7 @@ def cmd_orb(a):
     now = parse_now(a.now)
     at = parse_hhmm(a.at) if a.at else None
     cfg = read_config(a.config)
+    a.max_confirm = resolve_max_confirm(a.max_confirm, cfg)
     until = parse_hhmm(a.until or cfg.get("no_entries_after") or "15:30", "--until")
     data = failed = None
     explicit_day = None
@@ -1060,8 +1084,9 @@ def main(argv=None):
     p = sub.add_parser("orb", help="opening-range breakouts so far today")
     common(p, 5.0, 0)
     p.add_argument("--or-minutes", type=int, default=15)
-    p.add_argument("--max-confirm", type=int, default=MAX_CONFIRM,
-                   help="v8 charts to fetch in stage 2, most traded first (%d; 0 = all)" % MAX_CONFIRM)
+    p.add_argument("--max-confirm", type=int, default=None,
+                   help="v8 charts to fetch in stage 2, most traded first "
+                        "(default: config max_confirm, or %d when that key is absent; 0 = all)" % MAX_CONFIRM)
     p.add_argument("--at", help="cut the clock at this New York time, HH:MM")
     p.add_argument("--until", help="no new entries after HH:MM (default: config no_entries_after, 15:30)")
     p.add_argument("--config", default="trader/config.json")

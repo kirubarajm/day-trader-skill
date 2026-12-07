@@ -649,16 +649,74 @@ def describe(plan):
     return out
 
 
+def plans_dir(plan_path):
+    return os.path.join(os.path.dirname(plan_path) or ".", "plans")
+
+
+def _dump(path, doc):
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh, indent=2)
+        fh.write("\n")
+
+
+def save_plan(path, plan):
+    """Write the shared plan and trader/plans/SYMBOL.json.
+
+    One shared file is overwritten when the next name triggers, so the stop
+    and target for an open position have to live on that symbol's own file.
+    Any other plan that is still only proposed (it never became an order) is
+    marked stale and is not a live position."""
+    stored = dict(plan)
+    stored["status"] = "proposed"
+    stored.pop("stale_reason", None)
+    _dump(path, stored)
+    sym = str(stored.get("symbol") or "").upper()
+    folder = plans_dir(path)
+    os.makedirs(folder, exist_ok=True)
+    per = None
+    if sym:
+        per = os.path.join(folder, sym + ".json")
+        _dump(per, stored)
+    for name in os.listdir(folder):
+        if not name.endswith(".json"):
+            continue
+        if sym and name.upper() == sym + ".JSON":
+            continue
+        fp = os.path.join(folder, name)
+        try:
+            with open(fp, encoding="utf-8") as fh:
+                other = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(other, dict):
+            continue
+        if other.get("status", "proposed") != "proposed":
+            continue
+        other["status"] = "stale"
+        other["stale_reason"] = "never ordered"
+        _dump(fp, other)
+    return per
+
+
+def resolve_plan_path(plan_path, symbol=None):
+    """Per-symbol file when it exists, otherwise the shared plan path."""
+    if not symbol:
+        return plan_path
+    per = os.path.join(plans_dir(plan_path), str(symbol).strip().upper() + ".json")
+    if os.path.exists(per):
+        return per
+    return plan_path
+
+
 def cmd_plan(a):
     now = parse_now(a.now)
     plan, warnings = build_plan(a, now)
+    per = None
     if a.write:
-        d = os.path.dirname(a.write)
-        if d:
-            os.makedirs(d, exist_ok=True)
-        with open(a.write, "w", encoding="utf-8") as fh:
-            json.dump(plan, fh, indent=2)
-            fh.write("\n")
+        per = save_plan(a.write, plan)
     if a.json:
         print(json.dumps(dict(plan, warnings=warnings), indent=2))
         return 0
@@ -668,23 +726,31 @@ def cmd_plan(a):
         print("Note: " + w)
     if a.write:
         print("Wrote %s." % a.write)
+        if per:
+            print("Per-symbol plan: %s." % per)
     print("Next: /trader-timemachine replays it, then /trader-budget sizes it to your max loss. Nothing was placed.")
     return 0
 
 
 def cmd_show(a):
-    if not os.path.exists(a.plan):
-        print("No plan at %s yet. Make one: exit.py plan --write" % a.plan)
+    path = resolve_plan_path(a.plan, getattr(a, "symbol", None))
+    if not os.path.exists(path):
+        print("No plan at %s yet. Make one: exit.py plan --write" % path)
         return 1
-    plan = read_json(a.plan, "plan")
+    plan = read_json(path, "plan")
+    if getattr(a, "symbol", None) and str(plan.get("symbol") or "").upper() != a.symbol.strip().upper():
+        print("No plan for %s. Make one: exit.py plan --symbol %s --write" % (a.symbol.upper(), a.symbol.upper()))
+        return 1
     for k in ("symbol", "date", "entry", "stop", "target", "risk_per_share", "reward_risk", "flat_by"):
         if plan.get(k) is None:
-            raise PlanError("%s is missing %r: make a new plan with exit.py plan --write" % (a.plan, k))
+            raise PlanError("%s is missing %r: make a new plan with exit.py plan --write" % (path, k))
     if a.json:
         print(json.dumps(plan, indent=2))
         return 0
     for line in describe(dict({"setup": "orb", "interval": "5m", "stop_label": "", "target_label": ""}, **plan)):
         print(line)
+    if plan.get("status") == "stale":
+        print("This plan is stale: it was never ordered. It is not a live position.")
     today = to_eastern(parse_now(a.now)).date().isoformat()
     if plan["date"] != today:
         print("Note: this plan is for %s, not today (%s)." % (plan["date"], today))
@@ -718,6 +784,7 @@ def main(argv=None):
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("show", help="print the current plan")
     p.add_argument("--plan", default="trader/plan.json")
+    p.add_argument("--symbol", help="read trader/plans/SYMBOL.json instead of the shared file")
     p.add_argument("--now")
     p.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)

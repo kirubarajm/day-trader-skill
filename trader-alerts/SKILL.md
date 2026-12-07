@@ -48,7 +48,7 @@ reads saved quote files instead of the network.
 
 | file | what |
 | --- | --- |
-| `trader/plan.json` | the trade from trader-exit, for `add --from-plan` |
+| `trader/plan.json` | the latest trade from trader-exit, for `add --from-plan`. An open position uses `trader/plans/SYMBOL.json` for the symbol that filled. A stale plan is not reported as a live holding |
 | `trader/alerts.json` | the rules (`alerts.example.json` in this folder) |
 | `trader/state/alerts.json` | which rules rang and when, so each rings once |
 | `trader/prices.json` | the latest quotes, merged in, for trader-budget and trader-risk |

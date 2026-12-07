@@ -584,14 +584,287 @@ def apply_fill(portfolio_path, cfg, symbol, side, qty, price, date):
     return pf
 
 
-def log_fill(state_path, now, today, symbol, side, qty, price):
-    """A fill in the log, so trader-risk can count day trades (a buy and a sell the same day)."""
+def plans_dir(plan_path):
+    return os.path.join(os.path.dirname(plan_path or "") or ".", "plans")
+
+
+def set_plan_status(plan_path, symbol, status):
+    """Mark this symbol's plan live or closed. A missing file is left alone."""
+    if not plan_path or not symbol:
+        return
+    symbol = str(symbol).upper()
+    paths = [os.path.join(plans_dir(plan_path), symbol + ".json"), plan_path]
+    seen = set()
+    for path in paths:
+        if not path or path in seen or not os.path.isfile(path):
+            continue
+        seen.add(path)
+        try:
+            doc = read_json(path, "plan", required=False)
+        except TicketError:
+            continue
+        if not isinstance(doc, dict):
+            continue
+        if str(doc.get("symbol") or "").upper() != symbol:
+            continue
+        doc["status"] = status
+        if status != "stale":
+            doc.pop("stale_reason", None)
+        write_json(path, doc)
+
+
+def shares_held(pf, symbol):
+    if not isinstance(pf, dict):
+        return 0.0
+    total = 0.0
+    for p in pf.get("positions") or []:
+        if str(p.get("ticker") or p.get("symbol") or "").upper() != str(symbol).upper():
+            continue
+        n = _f(p.get("shares", p.get("qty")))
+        if n is None:
+            n = sum(_f(l.get("shares")) or 0 for l in (p.get("lots") or []))
+        total += n or 0.0
+    return total
+
+
+def _find_pos(pf, symbol):
+    if not isinstance(pf, dict):
+        return None
+    for p in pf.get("positions") or []:
+        if str(p.get("ticker") or p.get("symbol") or "").upper() == str(symbol).upper():
+            return p
+    return None
+
+
+def fifo_cost(pos, qty):
+    """Cost basis of selling qty shares, oldest lots first. Does not change the lots."""
+    if not pos:
+        return None
+    left = float(qty)
+    cost = 0.0
+    lots = sorted(pos.get("lots") or [], key=lambda l: str(l.get("date") or ""))
+    if not lots:
+        return None
+    for lot in lots:
+        sh = _f(lot.get("shares")) or 0.0
+        if sh <= 0 or left <= 1e-9:
+            continue
+        take = min(left, sh)
+        cost += (float(lot.get("cost") or 0) / sh) * take
+        left -= take
+    if left > 1e-4:
+        return None
+    return round(cost, 2)
+
+
+def sell_realized_loss(pf, symbol, qty, price):
+    """Dollars lost on a sell (0 when the sale is a gain). None if the cost basis is unknown."""
+    cost = fifo_cost(_find_pos(pf, symbol), qty)
+    if cost is None:
+        return None
+    loss = round(cost - round(float(qty) * float(price), 2), 2)
+    return loss if loss > 0 else 0.0
+
+
+def fill_matches(rec, symbol, side, qty, price, date=None, broker_id=None):
+    if rec.get("status") != "filled":
+        return False
+    if broker_id and rec.get("broker_order_id") and str(rec.get("broker_order_id")) == str(broker_id):
+        return True
+    if date and rec_day(rec) != date:
+        return False
+    if str(rec.get("symbol") or "").upper() != str(symbol).upper():
+        return False
+    if str(rec.get("side") or "").lower() != str(side).lower():
+        return False
+    rq, rp = _f(rec.get("qty")), _f(rec.get("price"))
+    if rq is None or rp is None:
+        return False
+    return abs(rq - float(qty)) <= 1e-6 and abs(rp - float(price)) <= 0.005
+
+
+def already_logged(state, symbol, side, qty, price, date=None, broker_id=None):
+    for rec in (state or {}).get("orders") or []:
+        if fill_matches(rec, symbol, side, qty, price, date, broker_id):
+            return True
+    return False
+
+
+def log_fill(state_path, now, today, symbol, side, qty, price, kind=None, realized_loss=None,
+             max_loss=None, broker_order_id=None):
+    """A fill in the log, so trader-risk can count entries, realized losses and day trades.
+
+    Buys and sells are both recorded. The same broker id, or the same symbol, side,
+    quantity and price on this date, is not written twice."""
     state = load_state(state_path)
-    state.setdefault("orders", []).append({
-        "at": ny_iso(now), "date": today, "status": "filled", "symbol": symbol.upper(), "side": side,
-        "qty": _str_num(float(qty)), "price": float(price),
-        "plain": "%s %s %s at %s" % (side.upper(), _str_num(float(qty)), symbol.upper(), _p(price))})
+    side = str(side).lower()
+    symbol = str(symbol).upper()
+    if already_logged(state, symbol, side, qty, price, today, broker_order_id):
+        return state
+    if kind is None:
+        kind = "entry" if side == "buy" else "exit"
+    rec = {
+        "at": ny_iso(now), "date": today, "status": "filled", "symbol": symbol, "side": side,
+        "qty": _str_num(float(qty)), "price": float(price), "kind": kind,
+        "plain": "%s %s %s at %s" % (side.upper(), _str_num(float(qty)), symbol, _p(price)),
+    }
+    if realized_loss is not None:
+        rec["realized_loss"] = round(float(realized_loss), 2)
+    if max_loss is not None:
+        rec["max_loss"] = round(float(max_loss), 2)
+    if broker_order_id:
+        rec["broker_order_id"] = str(broker_order_id)
+    state.setdefault("orders", []).append(rec)
     write_json(state_path, state)
+    return state
+
+
+def _broker_fills(broker):
+    """Filled orders from a saved broker snapshot. This does not call a broker."""
+    if not isinstance(broker, dict):
+        raise TicketError("broker data must be a JSON object (a saved snapshot, not a live call)")
+    rows = []
+    for key in ("fills", "orders", "results"):
+        if isinstance(broker.get(key), list):
+            rows = broker[key]
+            break
+    out = []
+    for order in rows:
+        if not isinstance(order, dict):
+            continue
+        state = str(order.get("state") or order.get("status") or "filled").lower()
+        if state not in ("filled", "partially_filled"):
+            continue
+        sym = str(order.get("symbol") or "").upper()
+        side = str(order.get("side") or "").lower()
+        qty = _f(order.get("cumulative_quantity"))
+        if qty is None:
+            qty = _f(order.get("filled_qty"))
+        if qty is None:
+            qty = _f(order.get("quantity"))
+        if qty is None:
+            qty = _f(order.get("qty"))
+        price = _f(order.get("average_price") or order.get("filled_price") or order.get("price"))
+        if not sym or side not in ("buy", "sell") or not qty or qty <= 0 or not price or price <= 0:
+            continue
+        out.append({
+            "symbol": sym, "side": side, "qty": qty, "price": price,
+            "id": order.get("id") or order.get("order_id") or order.get("broker_order_id"),
+            "realized_loss": _f(order.get("realized_loss")),
+        })
+    return out
+
+
+def _positions_from_broker(broker):
+    raw = broker.get("positions")
+    if raw is None:
+        raw = broker.get("equity_positions") or []
+    out = []
+    for p in raw:
+        if not isinstance(p, dict):
+            continue
+        sym = str(p.get("symbol") or p.get("ticker") or "").upper()
+        if p.get("quantity") is not None:
+            qty = _f(p.get("quantity"))
+        else:
+            qty = _f(p.get("shares", p.get("qty")))
+        if not sym or qty is None or qty <= 1e-9:
+            continue
+        avg = _f(p.get("average_buy_price") or p.get("average_price") or p.get("avg_price"))
+        cost = round(qty * avg, 2) if avg is not None else _f(p.get("cost"))
+        lots = []
+        if cost is not None:
+            lots.append({"id": "%s-1" % sym, "date": "", "shares": round(qty, 6), "cost": round(float(cost), 2)})
+        out.append({"ticker": sym, "shares": round(qty, 6), "lots": lots})
+    return out
+
+
+def _portfolio_from_broker(broker, previous, cfg):
+    has_cash = "cash" in broker or "buying_power" in broker
+    has_pos = "positions" in broker or "equity_positions" in broker
+    if not has_cash and not has_pos:
+        return None
+    cash = _f(broker.get("cash"))
+    if cash is None:
+        cash = _f(broker.get("buying_power"))
+    if cash is None and isinstance(previous, dict):
+        cash = _f(previous.get("cash"))
+    if cash is None:
+        cash = _f((cfg or {}).get("budget")) or 0.0
+    if has_pos:
+        positions = _positions_from_broker(broker)
+    elif isinstance(previous, dict):
+        positions = list(previous.get("positions") or [])
+    else:
+        positions = []
+    pf = {"cash": round(float(cash), 2), "positions": positions}
+    bp = _f(broker.get("buying_power"))
+    if bp is not None:
+        pf["buying_power"] = round(bp, 2)
+    eq = _f(broker.get("equity"))
+    if eq is None:
+        eq = _f(broker.get("account_value"))
+    if eq is not None:
+        pf["equity"] = round(eq, 2)
+    return pf
+
+
+def sync_from_broker(portfolio_path, state_path, broker, cfg, now, today, plan_path=None):
+    """Update the portfolio and the fill log from a saved broker snapshot.
+
+    Every filled buy and sell in the snapshot is logged once. Cash and positions
+    are replaced with the snapshot when it carries them. Nothing here calls a broker."""
+    if not isinstance(broker, dict):
+        raise TicketError("broker data must be a JSON object (a saved snapshot, not a live call)")
+    previous = read_json(portfolio_path, "portfolio", required=False)
+    state = load_state(state_path)
+    fills = _broker_fills(broker)
+    for fill in fills:
+        if already_logged(state, fill["symbol"], fill["side"], fill["qty"], fill["price"], today, fill.get("id")):
+            continue
+        realized = fill.get("realized_loss")
+        if realized is None and fill["side"] == "sell":
+            realized = sell_realized_loss(previous, fill["symbol"], fill["qty"], fill["price"])
+        kind = "entry" if fill["side"] == "buy" else "exit"
+        log_fill(state_path, now, today, fill["symbol"], fill["side"], fill["qty"], fill["price"],
+                 kind, realized, None, fill.get("id"))
+        state = load_state(state_path)
+    pf = _portfolio_from_broker(broker, previous, cfg)
+    if pf is not None:
+        write_json(portfolio_path, pf)
+    else:
+        pf = previous if isinstance(previous, dict) else {"cash": 0.0, "positions": []}
+    if plan_path:
+        for fill in fills:
+            held = shares_held(pf, fill["symbol"])
+            set_plan_status(plan_path, fill["symbol"], "live" if held > 1e-9 else "closed")
+    return pf
+
+
+def _mark_plan_for_fill(plan_path, symbol, side, portfolio):
+    held = shares_held(portfolio, symbol)
+    if str(side).lower() == "buy" or held > 1e-9:
+        set_plan_status(plan_path, symbol, "live")
+    else:
+        set_plan_status(plan_path, symbol, "closed")
+
+
+def plan_for_symbol(plan_path, symbol):
+    """The plan for the symbol that filled. A stale, never-ordered plan is skipped."""
+    symbol = str(symbol or "").upper()
+    per = os.path.join(plans_dir(plan_path), symbol + ".json")
+    for path in (per, plan_path):
+        if not path or not os.path.isfile(path):
+            continue
+        doc = read_json(path, "plan", required=False)
+        if not isinstance(doc, dict):
+            continue
+        if str(doc.get("symbol") or "").upper() != symbol:
+            continue
+        if doc.get("status") == "stale":
+            continue
+        return doc
+    return {}
 
 
 # ---------------------------------------------------------------- commands
@@ -715,15 +988,32 @@ def cmd_result(a):
     state["orders"].append(new)
     write_json(a.state, state)
     print("Recorded order %d as %s." % (a.index, a.status))
+    plan_path = getattr(a, "plan", None) or "trader/plan.json"
     if a.status == "placed" and a.filled_qty and a.filled_price:
-        apply_fill(a.portfolio, cfg, rec["symbol"], rec["side"], a.filled_qty, a.filled_price, today)
-        log_fill(a.state, now, today, rec["symbol"], rec["side"], a.filled_qty, a.filled_price)
+        pre = read_json(a.portfolio, "portfolio", required=False)
+        realized = None
+        if str(rec.get("side", "")).lower() == "sell":
+            realized = sell_realized_loss(pre, rec["symbol"], a.filled_qty, a.filled_price)
+        try:
+            apply_fill(a.portfolio, cfg, rec["symbol"], rec["side"], a.filled_qty, a.filled_price, today)
+        except TicketError:
+            if not getattr(a, "broker", None):
+                raise
+        kind = rec.get("kind") or ("entry" if str(rec.get("side", "")).lower() == "buy" else "exit")
+        log_fill(a.state, now, today, rec["symbol"], rec["side"], a.filled_qty, a.filled_price,
+                 kind, realized, rec.get("max_loss"), a.broker_id)
+        pf = read_json(a.portfolio, "portfolio", required=False) or {}
+        _mark_plan_for_fill(plan_path, rec["symbol"], rec.get("side"), pf)
         print("Added the fill to %s." % a.portfolio)
     elif a.status == "placed":
         print("When it fills, record it: ticket.py fill --symbol %s --side %s --qty Q --price P"
               % (rec["symbol"], rec["side"]))
         if rec.get("kind") == "entry" and is_bracket(order):
             print("When the stop-loss or the take-profit fills later, record that sell the same way.")
+    if getattr(a, "broker", None):
+        broker = read_json(a.broker, "broker snapshot")
+        sync_from_broker(a.portfolio, a.state, broker, cfg, now, today, plan_path)
+        print("Synced %s and %s from the broker snapshot." % (a.portfolio, a.state))
     return 0
 
 
@@ -733,11 +1023,28 @@ def cmd_fill(a):
     date = a.date or to_eastern(now).date().isoformat()
     if not re.match(r"^\d{4}-\d{2}-\d{2}$", date):
         raise TicketError("--date wants a date like 2026-10-19")
-    pf = apply_fill(a.portfolio, cfg, a.symbol, a.side, a.qty, a.price, date)
-    log_fill(a.state, now, date, a.symbol, a.side, a.qty, a.price)
+    plan_path = getattr(a, "plan", None) or "trader/plan.json"
+    if getattr(a, "broker", None):
+        broker = read_json(a.broker, "broker snapshot")
+        sync_from_broker(a.portfolio, a.state, broker, cfg, now, date, plan_path)
+    state = load_state(a.state)
+    if already_logged(state, a.symbol, a.side, a.qty, a.price, date, None):
+        pf = read_json(a.portfolio, "portfolio", required=False) or {"cash": 0, "positions": []}
+    else:
+        pre = read_json(a.portfolio, "portfolio", required=False)
+        realized = sell_realized_loss(pre, a.symbol, a.qty, a.price) if a.side == "sell" else None
+        try:
+            pf = apply_fill(a.portfolio, cfg, a.symbol, a.side, a.qty, a.price, date)
+        except TicketError:
+            if not getattr(a, "broker", None):
+                raise
+            pf = read_json(a.portfolio, "portfolio", required=False) or {"cash": 0, "positions": []}
+        kind = "entry" if a.side == "buy" else "exit"
+        log_fill(a.state, now, date, a.symbol, a.side, a.qty, a.price, kind, realized, None, None)
+        _mark_plan_for_fill(plan_path, a.symbol, a.side, pf)
     print("Recorded %s %s %s at %s on %s in %s. Cash now %s." % (a.side, a.qty, a.symbol.upper(),
                                                                 _money(a.price), date, a.portfolio,
-                                                                _money(pf["cash"])))
+                                                                _money(pf.get("cash", 0))))
     return 0
 
 
@@ -758,9 +1065,8 @@ def cmd_flatten(a):
         if qty <= 1e-9:
             raise TicketError("nothing to flatten: no %s shares in %s. Check the broker (get_open_position "
                               "%s) and pass --qty if you do hold some" % (sym, a.portfolio, sym))
-    plan = read_json(a.plan, "plan", required=False) or {}
-    flat_by = (plan.get("flat_by") if str(plan.get("symbol", "")).upper() == sym else None) \
-        or cfg.get("flat_by") or "15:55"
+    plan = plan_for_symbol(a.plan, sym)
+    flat_by = plan.get("flat_by") or cfg.get("flat_by") or "15:55"
     order = {"symbol": sym, "side": "sell", "qty": _qty_text(qty), "type": "market", "time_in_force": "day",
              "why": "flat by %s New York: closes the %s day trade before the close (qty from %s)"
              % (flat_by, sym, source)}
@@ -847,6 +1153,8 @@ def main(argv=None):
     p.add_argument("--filled-qty")
     p.add_argument("--filled-price")
     p.add_argument("--portfolio", default="trader/portfolio.json")
+    p.add_argument("--plan", default="trader/plan.json")
+    p.add_argument("--broker", help="saved broker snapshot JSON; syncs portfolio and logs every fill in it")
     p = sub.add_parser("fill", help="record a fill in trader/portfolio.json")
     p.add_argument("--symbol", required=True)
     p.add_argument("--side", required=True, choices=["buy", "sell"])
@@ -857,6 +1165,8 @@ def main(argv=None):
     p.add_argument("--portfolio", default="trader/portfolio.json")
     p.add_argument("--config", default="trader/config.json")
     p.add_argument("--state", default="trader/state/broker.json")
+    p.add_argument("--plan", default="trader/plan.json")
+    p.add_argument("--broker", help="saved broker snapshot JSON; syncs portfolio and logs every fill in it")
     p = sub.add_parser("flatten", help="a sell ticket that closes a symbol's position by flat_by")
     p.add_argument("--symbol", required=True)
     p.add_argument("--qty", help="shares you hold, from get_open_position (default: trader/portfolio.json)")

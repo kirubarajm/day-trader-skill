@@ -47,7 +47,7 @@ What blocks an entry (on top):
   reward:risk   (target - entry) / (entry - stop) under min_reward_risk
   daily loss    the max losses at the stops of today's entries plus this one
                 over max_daily_loss_usd (win or lose, each counts in full)
-  trades        max_trades_per_day entries already placed today
+  trades        max_trades_per_day entries already placed or filled today
   window        before no_entries_before or after no_entries_after (New York
                 time), or the market is closed (weekend, NYSE holiday, outside
                 9:30 to the close; on a 1:00 p.m. early close the window ends
@@ -348,6 +348,32 @@ def placed_today(state, today):
     return out
 
 
+def _side_key(rec):
+    return (str(rec.get("symbol", "")).upper(), str(rec.get("side", "")).lower())
+
+
+def records_today(state, today):
+    """Orders that count today.
+
+    Every placed record counts. A filled record counts too when that symbol
+    and side has no placed line: the fill is the only local evidence the
+    order happened. A fill written next to its placed line is not a second
+    order, so the daily entry count is not doubled."""
+    rows = [r for r in (state or {}).get("orders", []) if rec_day(r) == today]
+    placed = [r for r in rows if r.get("status") == "placed"]
+    seen = set(_side_key(r) for r in placed)
+    out = list(placed)
+    for r in rows:
+        if r.get("status") != "filled":
+            continue
+        key = _side_key(r)
+        if key in seen:
+            continue
+        out.append(r)
+        seen.add(key)
+    return out
+
+
 def day_trades(state, today):
     """Day trades in the last 5 business days: a (day, symbol) with both a buy
     and a sell placed or filled that day. An entry placed today counts too: it
@@ -384,17 +410,33 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
     today = today or now_et.date().isoformat()
     acct, top_warn = account(c, portfolio, prices)
     blocked = {str(b).upper() for b in c.get("blocked") or []}
-    done_today = placed_today(state, today)
+    done_today = records_today(state, today)
     count_today = len(done_today)
     entries_today = [r for r in done_today if rec_is_entry(r)]
     loss_today = 0.0
+    entry_loss_symbols = set()
     for r in entries_today:
         ml = _f(r.get("max_loss"))
         if ml is None:
-            top_warn.append("an entry placed today (%s %s) has no max loss in the log; not counted in "
+            ml = _f(r.get("realized_loss"))
+        if ml is None:
+            top_warn.append("an entry today (%s %s) has no max loss in the log; not counted in "
                             "the daily loss" % (r.get("side"), r.get("symbol")))
         else:
             loss_today += ml
+            # A planned max loss already covers that symbol. A zero realized
+            # loss on the fill does not: the closing sell may carry the loss.
+            if r.get("max_loss") is not None or ml > 0:
+                entry_loss_symbols.add(str(r.get("symbol", "")).upper())
+    for r in (state or {}).get("orders", []):
+        if r.get("status") != "filled" or rec_day(r) != today or rec_is_entry(r):
+            continue
+        sym = str(r.get("symbol", "")).upper()
+        if sym in entry_loss_symbols:
+            continue
+        rl = _f(r.get("realized_loss"))
+        if rl:
+            loss_today += rl
     placed_keys = {(str(r.get("symbol", "")).upper(), r.get("side")) for r in done_today}
     win_reasons, win_warns = window_check(now_et, c)
     pdt_n, pdt_list = day_trades(state, today) if c.get("pdt_guard") else (0, [])

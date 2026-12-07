@@ -17,7 +17,12 @@ How many shares. Whole shares unless "fractional" is true (a missing key
 counts as false). The share count is the floor of the smallest of:
 
     max loss       max_loss_per_trade_usd / risk per share (entry minus stop)
-    position cap   budget x max_position_pct / entry
+    position cap   min(budget, live account) x max_position_pct / entry
+                   The live account is cash plus holdings, the same total
+                   trader-risk caps against. Whatever max_position_pct is
+                   (75, 30, or anything else), a trade sized at that cap
+                   fits the risk cap. No portfolio yet: the config budget,
+                   which is what risk uses for a fresh account.
     max order      max_order_usd / entry
     cash           (budget minus the cash buffer) / entry
                    (and no more than the cash in trader/portfolio.json, if you have one)
@@ -248,6 +253,39 @@ def load_prices(path):
     return out
 
 
+def account_equity(portfolio, prices=None):
+    """(total, {symbol: value}) or (None, {}).
+
+    The total is cash plus open positions: the dollars trader-risk multiplies
+    by max_position_pct. A known price values a holding; otherwise its cost
+    basis. No portfolio, or no cash number, means None: the caller keeps the
+    config budget, which is what risk uses for a fresh account."""
+    if not isinstance(portfolio, dict) or _f(portfolio.get("cash")) is None:
+        return None, {}
+    price_map = {}
+    for k, v in (prices or {}).items():
+        n = _f(v)
+        if n and n > 0:
+            price_map[str(k).upper()] = n
+    values = {}
+    for p in portfolio.get("positions") or []:
+        if not isinstance(p, dict):
+            continue
+        t = str(p.get("ticker") or p.get("symbol") or "").upper()
+        if not t:
+            continue
+        n = _f(p.get("shares", p.get("qty")))
+        if n is None:
+            n = sum(_f(l.get("shares")) or 0 for l in (p.get("lots") or []))
+        n = n or 0.0
+        if t in price_map:
+            values[t] = values.get(t, 0.0) + n * price_map[t]
+        else:
+            values[t] = values.get(t, 0.0) + sum(
+                _f(l.get("cost")) or 0 for l in (p.get("lots") or []))
+    return float(portfolio["cash"]) + sum(values.values()), values
+
+
 def price_time(doc, sym):
     """When this symbol's price is from: the quote's own time (detail[sym].time), else when it
     was fetched (detail[sym].fetched), else the file's as_of."""
@@ -337,13 +375,18 @@ def money(x):
 
 # ---------------------------------------------------------------- plan mode (the default)
 
-def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=None):
+def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=None,
+               account_value=None, held_value=None):
     """Pure function: one plan + your rules -> the sizing (a dict). qty may be 0.
 
-    limit  the limit price for a limit order (None = market)
-    price  a FRESH latest price; a market order is sized at the higher of it and the plan's entry
-    cash   the cash in trader/portfolio.json, if there is one
-    today  New York date (YYYY-MM-DD); a plan for another day is refused"""
+    limit          the limit price for a limit order (None = market)
+    price          a FRESH latest price; a market order is sized at the higher of it and the plan's entry
+    cash           the cash in trader/portfolio.json, if there is one
+    today          New York date (YYYY-MM-DD); a plan for another day is refused
+    account_value  live account total trader-risk uses (cash plus holdings). The position cap
+                   is max_position_pct of min(budget, this). None: cap against the budget.
+    held_value     market value already held in this symbol, subtracted from the position cap
+                   so a new order at the cap still fits (risk checks held plus the new order)"""
     c = dict(DEFAULTS)
     c.update(cfg or {})
     if not isinstance(plan, dict):
@@ -369,6 +412,19 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
     budget = float(budget if budget is not None else (c.get("budget") or 0))
     if budget <= 0:
         raise SizeError("no budget: pass --budget or set \"budget\" in trader/config.json")
+    # Position cap uses the tighter of the config budget and the live account.
+    # Risk multiplies that same account total by max_position_pct, whatever the
+    # percent is, so a trade sized here at the cap is not over the risk cap.
+    cap_basis = budget
+    cap_from_account = False
+    if account_value is not None:
+        live = float(account_value)
+        if live < cap_basis:
+            cap_basis = live if live > 0 else 0.0
+            cap_from_account = True
+    held = float(held_value or 0.0)
+    if held < 0:
+        held = 0.0
     buf_pct = float(c.get("cash_buffer_pct") or 0)
     if not 0 <= buf_pct < 100:
         raise SizeError("cash_buffer_pct must be between 0 and 100")
@@ -407,9 +463,21 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
                        "how": "%s max loss / %s risk a share" % (money(max_loss), _price(risk))})
     cap_pct = _f(c.get("max_position_pct"))
     if cap_pct:
-        cap = round(budget * cap_pct / 100.0, 2)
+        raw = cap_basis * cap_pct / 100.0
+        # Floor to the cent when the live account is under the budget. Rounding
+        # up can put the order a fraction of a cent over the line risk draws
+        # (it blocks only above the cap plus half a cent).
+        cap = math.floor(raw * 100 + EPS) / 100.0 if cap_from_account else round(raw, 2)
+        if held > 0:
+            cap = max(0.0, round(cap - held, 2))
+        of = ("%s live account" % money(cap_basis)) if cap_from_account else money(cap_basis)
+        if held > 0:
+            how = "%s%% of %s minus %s already held = %s / %s" % (
+                _num(cap_pct), of, money(held), money(cap), _price(ref))
+        else:
+            how = "%s%% of %s = %s / %s" % (_num(cap_pct), of, money(cap), _price(ref))
         limits.append({"name": "position cap", "usd": cap, "per": ref, "shares": shares_for(cap, ref, fractional),
-                       "how": "%s%% of %s = %s / %s" % (_num(cap_pct), money(budget), money(cap), _price(ref))})
+                       "how": how})
     max_order = _f(c.get("max_order_usd"))
     if max_order:
         limits.append({"name": "max order", "usd": max_order, "per": ref,
@@ -455,7 +523,9 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
         "entry": ref, "entry_from": ref_from, "stop": stop, "target": target,
         "risk_per_share": risk, "reward_risk": round(reward_c / float(risk_c), 2),
         "stop_label": plan.get("stop_label", ""), "target_label": plan.get("target_label", ""),
-        "budget": budget, "cash_buffer_pct": buf_pct, "cash_buffer": cash_buffer, "cash_available": available,
+        "budget": budget, "cap_basis": round(float(cap_basis), 2),
+        "account_value": None if account_value is None else round(float(account_value), 2),
+        "cash_buffer_pct": buf_pct, "cash_buffer": cash_buffer, "cash_available": available,
         "max_loss_per_trade_usd": max_loss, "limits": limits, "qty": qty, "bound_by": bound[0],
         "cost": cost, "max_loss": loss, "flat_by": plan.get("flat_by") or c.get("flat_by"),
         "order_type": "limit" if limit is not None else "market", "refusal": refusal,
@@ -865,6 +935,7 @@ def run_plan(a, cfg):
     sym = str((plan or {}).get("symbol") or "").upper()
     notes, price = [], None
     ppath = a.prices or ("trader/prices.json" if os.path.exists("trader/prices.json") else None)
+    price_map = load_prices(ppath) if ppath and os.path.exists(ppath) else {}
     if ppath and limit is None and sym:
         pdoc = read_json(ppath, "prices")
         p, t, fresh = fresh_price(pdoc, sym, now)
@@ -879,10 +950,17 @@ def run_plan(a, cfg):
                          % (sym, ppath, ("from " + to_eastern(t).strftime("%Y-%m-%d %H:%M") + " New York")
                             if t else "undated", FRESH_MINUTES))
     cash = None
+    equity, held = None, 0.0
     if a.portfolio and os.path.exists(a.portfolio):
         pf = read_json(a.portfolio, "portfolio")
-        cash = _f(pf.get("cash")) if isinstance(pf, dict) else None
-    s = size_trade(plan, cfg, a.budget, limit, price, cash, today)
+        if isinstance(pf, dict):
+            cash = _f(pf.get("cash"))
+            equity, values = account_equity(pf, price_map)
+            held = values.get(sym, 0.0) if sym else 0.0
+    s = size_trade(plan, cfg, a.budget, limit, price, cash, today, equity, held)
+    if s.get("account_value") is not None and s["cap_basis"] < s["budget"] - 0.005:
+        notes.append("Position cap uses the live account %s, under the %s budget, so a trade at the cap "
+                     "stays inside trader-risk." % (money(s["cap_basis"]), money(s["budget"])))
     order = bracket_order(s)
     if order and a.write:
         src = "trader/plan.json (%s %s %s)" % (s["symbol"], s["setup"] or "plan", s["date"] or today)

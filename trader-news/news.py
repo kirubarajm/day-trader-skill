@@ -135,8 +135,19 @@ def watch_from_files(portfolio="trader/portfolio.json", watchlist="trader/watchl
         if sym:
             out[sym.upper()] = h.get("name")
     pl = load_json(plan) or {}
-    if pl.get("symbol"):
+    if isinstance(pl, dict) and pl.get("symbol") and pl.get("status") != "stale":
         out.setdefault(pl["symbol"].upper(), pl.get("name"))
+    folder = os.path.join(os.path.dirname(plan) or ".", "plans") if plan else ""
+    if folder and os.path.isdir(folder):
+        for name in sorted(os.listdir(folder)):
+            if not name.endswith(".json"):
+                continue
+            doc = load_json(os.path.join(folder, name)) or {}
+            if not isinstance(doc, dict) or not doc.get("symbol"):
+                continue
+            if doc.get("status") not in ("live", "ordered"):
+                continue
+            out.setdefault(str(doc["symbol"]).upper(), doc.get("name"))
     pf = load_json(portfolio) or {}
     for p in pf.get("positions", []):
         sym = p.get("ticker") or p.get("symbol")

@@ -568,6 +568,49 @@ class Cli(unittest.TestCase):
         self.assertEqual(sum(1 for c in calls if c.startswith("/v7/")), 12)   # 234 symbols, 20 a request
         self.assertTrue(all("range=1d&interval=5m" in c for c in calls))
 
+    def test_max_confirm_defaults_to_200_until_config_sets_it(self):
+        self.assertEqual(scan.resolve_max_confirm(None, {}), 200)
+        self.assertEqual(scan.resolve_max_confirm(None, {"no_entries_after": "15:30"}), 200)
+        self.assertEqual(scan.resolve_max_confirm(None, {"max_confirm": 30}), 30)
+        self.assertEqual(scan.resolve_max_confirm(0, {"max_confirm": 30}), 0)
+        self.assertEqual(scan.resolve_max_confirm(10, {"max_confirm": 30}), 10)
+        with self.assertRaises(scan.ScanError):
+            scan.resolve_max_confirm(None, {"max_confirm": "lots"})
+
+    def test_config_max_confirm_is_the_cap_when_the_flag_is_absent(self):
+        bundle = json.loads(scan._read_maybe_gz(WALL))
+        calls = []
+
+        def get(path):
+            calls.append(path)
+            if path.startswith("/v7/finance/spark"):
+                res = []
+                for y in path.split("symbols=")[1].split("&")[0].split(","):
+                    r = ((bundle.get(y.replace("-", ".")) or {}).get("chart") or {}).get("result")
+                    if r:
+                        closes = r[0]["indicators"]["quote"][0].get("close", [])
+                        res.append({"symbol": y, "response": [dict(r[0], indicators={"quote": [{"close": closes}]})]})
+                return json.dumps({"spark": {"result": res, "error": None}})
+            return json.dumps(bundle[path.split("/chart/")[1].split("?")[0].replace("-", ".")])
+
+        old_get, old_sleep, real_now = scan.yahoo_get, scan.SLEEP, scan.parse_now
+        scan.yahoo_get, scan.SLEEP = get, (lambda s: None)
+        scan.parse_now = lambda text: real_now(text or "2026-10-19 10:20")
+        uni = os.path.join(self.d, "u.txt")
+        cfg = os.path.join(self.d, "config.json")
+        with open(uni, "w") as fh:
+            fh.write("\n".join(sorted(bundle)) + "\n")
+        with open(cfg, "w") as fh:
+            json.dump({"max_confirm": 10, "no_entries_after": "15:30"}, fh)
+        try:
+            code, text, err = run(["orb", "--universe", uni, "--now", "2026-10-19 10:15", "--min-price", "0",
+                                   "--config", cfg, "--no-write"])
+        finally:
+            scan.yahoo_get, scan.SLEEP, scan.parse_now = old_get, old_sleep, real_now
+        self.assertEqual(code, 0, err)
+        self.assertIn("PARTIAL: 85 more candidates were not checked", text)
+        self.assertEqual(sum(1 for c in calls if c.startswith("/v8/")), 10)
+
     def test_plain_messages_and_exit_codes(self):
         code, _, err = run(["orb", "--offline", WALL, "--now", "2026-10-17 10:15", "--out", self.wl])
         self.assertEqual(code, 1)

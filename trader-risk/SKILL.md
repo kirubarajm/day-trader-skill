@@ -91,7 +91,10 @@ How the numbers work:
   understate the risk at 10:55 after the price ran up. An older price is not
   used, and it says so.
 - **Daily loss** counts the full max loss of every entry placed today, win or
-  lose, as trader-broker logged it. Three full-size trades use up a $150 day.
+  lose, as trader-broker logged it. A filled record with no placed line for
+  that symbol and side also counts as an entry, and a filled sell's realized
+  loss counts when that symbol's entry did not already carry a max loss. The
+  placed line and its fill are not counted twice. Three full-size trades use up a $150 day.
 - **The window** is New York time, worked out in the tool (daylight saving
   included), never from the computer's clock zone. Weekends and NYSE holidays
   are closed. On a 1:00 p.m. early close the window ends 3 hours earlier too.

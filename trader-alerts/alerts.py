@@ -523,14 +523,102 @@ def rules_from_plan(plan, cfg_flat_by=None):
 
 # ---------------------------------------------------------------- commands
 
+def plans_dir(plan_path):
+    return os.path.join(os.path.dirname(plan_path or "") or ".", "plans")
+
+
+def read_symbol_plan(plan_path, symbol):
+    """The plan for one symbol: its own file, else the shared file if it matches.
+
+    A stale plan (written, never ordered) is ignored."""
+    symbol = str(symbol or "").upper()
+    if not symbol:
+        return None
+    per = os.path.join(plans_dir(plan_path), symbol + ".json")
+    for path in (per, plan_path):
+        doc = _read(path, None)
+        if not isinstance(doc, dict):
+            continue
+        if str(doc.get("symbol") or "").upper() != symbol:
+            continue
+        if doc.get("status") == "stale":
+            continue
+        return doc
+    return None
+
+
+def held_symbols(portfolio_path):
+    pf = _read(portfolio_path, {})
+    out = []
+    if not isinstance(pf, dict):
+        return out
+    for p in pf.get("positions") or []:
+        sym = str(p.get("ticker") or p.get("symbol") or "").upper()
+        try:
+            n = float(p.get("shares", p.get("qty")) or 0)
+        except (TypeError, ValueError):
+            n = 0.0
+        if sym and n > 1e-9 and sym not in out:
+            out.append(sym)
+    return out
+
+
+def plan_is_live(plan):
+    """A plan with no status is the legacy file and still counts. proposed, stale
+    and closed are not open positions."""
+    if not isinstance(plan, dict) or not plan.get("symbol"):
+        return False
+    if plan.get("status") in ("stale", "proposed", "closed"):
+        return False
+    return True
+
+
+def plan_for_alerts(plan_path, portfolio_path, symbol=None):
+    """Stop and target for the symbol that filled, not whatever plan.json says now."""
+    if symbol:
+        plan = read_symbol_plan(plan_path, symbol)
+        if plan is None:
+            raise AlertError("no plan for %s (run trader-exit for that symbol)" % symbol.upper())
+        return plan
+    found = []
+    for sym in held_symbols(portfolio_path):
+        plan = read_symbol_plan(plan_path, sym)
+        if plan:
+            found.append(plan)
+    if len(found) == 1:
+        return found[0]
+    if len(found) > 1:
+        lives = [p for p in found if p.get("status") in ("live", "ordered")]
+        if len(lives) == 1:
+            return lives[0]
+        names = ", ".join(str(p.get("symbol")) for p in found)
+        raise AlertError("more than one open position has a plan (%s): pass --symbol for the one that filled"
+                         % names)
+    doc = _read(plan_path, None)
+    if not isinstance(doc, dict) or not doc.get("symbol"):
+        raise AlertError("no plan at %s (run trader-exit first)" % plan_path)
+    if doc.get("status") == "stale":
+        raise AlertError("the plan for %s is stale: it was never ordered, so it is not a live position"
+                         % doc.get("symbol"))
+    return doc
+
+
 def holdings(a):
     syms = []
     pf = _read(a.portfolio, {})
     for p in pf.get("positions", []) if isinstance(pf, dict) else []:
         syms.append(str(p.get("ticker") or p.get("symbol") or "").upper())
     plan = _read(a.plan, {})
-    if isinstance(plan, dict) and plan.get("symbol"):
+    if plan_is_live(plan):
         syms.append(str(plan["symbol"]).upper())
+    folder = plans_dir(a.plan)
+    if os.path.isdir(folder):
+        for name in sorted(os.listdir(folder)):
+            if not name.endswith(".json"):
+                continue
+            doc = _read(os.path.join(folder, name), None)
+            if plan_is_live(doc):
+                syms.append(str(doc["symbol"]).upper())
     return [s for s in syms if s]
 
 
@@ -626,9 +714,7 @@ def cmd_add(a):
     doc = _read(a.rules, {"rules": []})
     doc.setdefault("rules", [])
     if a.from_plan:
-        plan = _read(a.plan, None)
-        if plan is None:
-            raise AlertError("no plan at %s (run trader-exit first)" % a.plan)
+        plan = plan_for_alerts(a.plan, getattr(a, "portfolio", None), a.symbol)
         cfg = _read(a.config, {}) if a.config else {}
         new = rules_from_plan(plan, (cfg or {}).get("flat_by"))
         ids = {r["id"] for r in new}
@@ -756,6 +842,8 @@ def main(argv=None):
     g.add_argument("--at", metavar="HH:MM", help="a time alert, New York time")
     g.add_argument("--from-plan", action="store_true", help="stop, target and flat-by-close from the plan")
     p.add_argument("--plan", default="trader/plan.json")
+    p.add_argument("--portfolio", default="trader/portfolio.json",
+                   help="open positions; their plan wins over a newer shared plan.json")
     p.add_argument("--config", default="trader/config.json", help="flat_by when the plan has none")
     p.add_argument("--label", help="what a time alert says, e.g. \"flat by close\"")
     p.add_argument("--before-close", action="store_true",

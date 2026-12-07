@@ -143,6 +143,8 @@ python3 trader-analyst/facts.py TSLA                                   # quarter
 python3 trader-pelosi/ptr.py index --member pelosi                     # her PTRs this year
 ```
 
+`max_confirm` in `trader/config.json` (see `trader-budget/config.example.json`) is how many opening-range candidates the scanner confirms with a full chart, most traded first. When the key is missing it stays 200, which is what the scanner does today. `0` confirms every candidate. `--max-confirm` on the command overrides the config for that run.
+
 ```bash
 python3 -m unittest discover -s tests -v
 ```

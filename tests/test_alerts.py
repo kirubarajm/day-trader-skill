@@ -438,6 +438,58 @@ class Cli(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(sorted(json.loads(text)["quotes"]), ["KO", "TSLA"])
 
+    def test_position_alerts_use_the_filled_symbols_plan(self):
+        plans = os.path.join(self.d, "plans")
+        os.makedirs(plans)
+        plan_path = os.path.join(self.d, "plan.json")
+        with open(plan_path, "w") as fh:
+            json.dump({"symbol": "MA", "stop": 500.0, "target": 520.0, "flat_by": "15:50",
+                       "date": "2026-10-19", "status": "proposed"}, fh)
+        with open(os.path.join(plans, "TSLA.json"), "w") as fh:
+            json.dump({"symbol": "TSLA", "stop": 358.32, "target": 370.04, "flat_by": "15:55",
+                       "date": "2026-10-19", "status": "live"}, fh)
+        with open(os.path.join(plans, "MA.json"), "w") as fh:
+            json.dump({"symbol": "MA", "stop": 500.0, "target": 520.0, "flat_by": "15:50",
+                       "status": "stale", "stale_reason": "never ordered"}, fh)
+        pf = os.path.join(self.d, "portfolio.json")
+        with open(pf, "w") as fh:
+            json.dump({"cash": 10, "positions": [{"ticker": "TSLA", "shares": 1}]}, fh)
+        code, text, err = run(["add", "--from-plan", "--plan", plan_path, "--portfolio", pf,
+                               "--rules", self.rules, "--state", self.state,
+                               "--config", os.path.join(self.d, "none")])
+        self.assertEqual(code, 0, err)
+        self.assertIn("tsla-plan-stop", text)
+        self.assertNotIn("ma-plan", text)
+        with open(self.rules) as fh:
+            rules = json.load(fh)["rules"]
+        stop = [r for r in rules if r["id"] == "tsla-plan-stop"][0]
+        self.assertEqual(stop["price"], 358.32)
+
+    def test_a_stale_plan_is_not_a_live_holding(self):
+        plans = os.path.join(self.d, "plans")
+        os.makedirs(plans)
+        plan_path = os.path.join(self.d, "plan.json")
+        with open(plan_path, "w") as fh:
+            json.dump({"symbol": "MA", "status": "stale", "stale_reason": "never ordered"}, fh)
+        with open(os.path.join(plans, "MA.json"), "w") as fh:
+            json.dump({"symbol": "MA", "status": "stale", "stale_reason": "never ordered"}, fh)
+        with open(os.path.join(plans, "TSLA.json"), "w") as fh:
+            json.dump({"symbol": "TSLA", "status": "live", "stop": 358.32, "target": 370.04}, fh)
+        pf = os.path.join(self.d, "portfolio.json")
+        with open(pf, "w") as fh:
+            json.dump({"cash": 0, "positions": [{"ticker": "KO", "shares": 1}]}, fh)
+        code, text, err = run(["quote", "--holdings", "--portfolio", pf, "--plan", plan_path,
+                               "--offline", QDIR, "--json"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(sorted(json.loads(text)["quotes"]), ["KO", "TSLA"])
+        empty = os.path.join(self.d, "empty.json")
+        with open(empty, "w") as fh:
+            json.dump({"cash": 0, "positions": []}, fh)
+        code, _, err = run(["add", "--from-plan", "--plan", plan_path, "--portfolio", empty,
+                            "--rules", self.rules, "--state", self.state])
+        self.assertEqual(code, 1)
+        self.assertIn("stale", err)
+
     def test_clock_exit_codes(self):
         self.assertEqual(run(["clock", "--now", "2026-10-19 10:15"])[0], 0)
         code, text, _ = run(["clock", "--now", "2026-12-25T10:00"])

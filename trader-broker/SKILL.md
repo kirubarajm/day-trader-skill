@@ -52,8 +52,8 @@ is a real yes for that order, builds the flatten ticket, and keeps the log in
 | `trader/orders.json` | the proposed orders (trader-budget writes it; `flatten` replaces it) |
 | `trader/state/risk.json` | trader-risk's verdicts; only a PASS from today is READY |
 | `trader/state/broker.json` | every yes, no, placed, failed and filled, with each entry's max loss |
-| `trader/portfolio.json` | cash and shares, updated by `fill` and by `result --filled-qty` |
-| `trader/plan.json` | the flat-by time for `flatten` |
+| `trader/portfolio.json` | cash and shares, updated by `fill`, by `result --filled-qty`, and by `fill --broker snapshot.json` |
+| `trader/plan.json` | the flat-by time for `flatten`. `flatten` reads `trader/plans/SYMBOL.json` for the symbol being closed |
 
 ## Setup A: Alpaca (official MCP server, Claude Desktop)
 
@@ -201,6 +201,12 @@ that draft orders to Needs approval too.
   (`alerts.py add --from-plan`). The bracket's own orders do the stopping.
 - When the stop-loss or the take-profit fills, record it:
   `ticket.py fill --symbol TSLA --side sell --qty 8 --price 358.32`.
+  That writes the sell to `trader/state/broker.json` and updates
+  `trader/portfolio.json`. Pass `--broker snapshot.json` (a file you saved from
+  the broker: cash, positions, filled orders) to sync both from that snapshot.
+  The tool does not call the broker. Every filled buy and sell in the snapshot
+  is logged once. trader-risk counts a filled record toward today's entries and
+  realized loss.
 - By `flat_by` (15:55 New York), anything still open gets closed:
   1. Ask Alpaca how many shares are held: `get_open_position` (read only).
   2. `ticket.py flatten --symbol TSLA --qty 8` writes a market sell for those

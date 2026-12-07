@@ -588,5 +588,27 @@ class Cli(unittest.TestCase):
         self.assertIn("--today wants", err.getvalue())
 
 
+class FilledRecords(unittest.TestCase):
+    def test_filled_records_count_when_the_placed_line_is_missing(self):
+        st = {"orders": [
+            {"symbol": "AAA", "side": "buy", "status": "filled", "date": TODAY, "kind": "entry",
+             "qty": "1", "price": 10, "max_loss": 4.0},
+            {"symbol": "BBB", "side": "sell", "status": "filled", "date": TODAY, "kind": "exit",
+             "qty": "1", "price": 8, "realized_loss": 3.5},
+        ]}
+        res = check.check([tsla()], cfg(), state=st, now=at(NOW))
+        self.assertEqual(verdicts(res), ["PASS"], reasons(res))
+        self.assertEqual(res["today"]["entries_placed"], 1)
+        self.assertEqual(res["today"]["loss_at_risk"], 7.5)
+
+    def test_a_fill_beside_its_placed_line_is_not_a_second_entry(self):
+        st = {"orders": [placed("TSLA"),
+                         {"symbol": "TSLA", "side": "buy", "status": "filled", "date": TODAY,
+                          "qty": "8", "price": 364.2, "kind": "entry"}]}
+        res = check.check([tsla()], cfg(), state=st, now=at(NOW))
+        self.assertIn("already placed today", " ".join(res["results"][0]["reasons"]))
+        self.assertEqual((res["today"]["entries_placed"], res["today"]["loss_at_risk"]), (1, 46.88))
+
+
 if __name__ == "__main__":
     unittest.main()

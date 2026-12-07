@@ -25,6 +25,7 @@ CONTRACT_CFG = {
     "no_entries_before": "09:45", "no_entries_after": "15:30", "flat_by": "15:55",
     "fractional": False, "broker": "alpaca", "paper": True, "blocked": [],
     "allow_options": False, "allow_margin": False, "allow_short": False, "pdt_guard": False,
+    "max_confirm": 200,
     "sec_user_agent": "Your Name you@example.com",
 }
 # v1's rules, for the weights mode tests
@@ -492,6 +493,71 @@ class FractionalShares(unittest.TestCase):
                               "--now", NOW, "--write", out + ".2"])
             self.assertEqual(code, 1)
             self.assertFalse(os.path.exists(out + ".2"))
+
+
+class LiveAccountCap(unittest.TestCase):
+    """Budget 99.28 against a live account of 98.44.
+
+    Sizing at the config budget sits over the risk cap. Sizing at
+    min(budget, live account) passes, at 75% and at 30%."""
+
+    def _plan(self):
+        return plan(symbol="EXP", entry=10.0, stop=9.50, target=10.50)
+
+    def test_the_cap_matches_risk_for_any_position_pct(self):
+        check = load("trader-risk", "check")
+        now = check.parse_now(NOW)
+        for pct in (75, 30):
+            c = cfg(budget=99.28, fractional=True, max_position_pct=pct)
+            p = self._plan()
+            bare = size.size_trade(p, c, today=TODAY)
+            live = size.size_trade(p, c, account_value=98.44, today=TODAY)
+            limit = 98.44 * pct / 100.0
+            self.assertGreater(bare["cost"], limit + 0.005, pct)
+            self.assertLessEqual(live["cost"], limit + 0.005, pct)
+            self.assertEqual(live["bound_by"], "position cap", pct)
+            self.assertAlmostEqual(live["cap_basis"], 98.44, places=2)
+            portfolio = {"cash": 98.44, "positions": []}
+            passed = check.check([size.bracket_order(live)], c, portfolio=portfolio, now=now)
+            self.assertEqual(passed["results"][0]["verdict"], "PASS", passed["results"][0]["reasons"])
+            self.assertNotIn("position:", " ".join(passed["results"][0]["reasons"]))
+            blocked = check.check([size.bracket_order(bare)], c, portfolio=portfolio, now=now)
+            self.assertIn("position:", " ".join(blocked["results"][0]["reasons"]))
+
+    def test_shares_already_held_count_toward_the_same_cap(self):
+        check = load("trader-risk", "check")
+        c = cfg(budget=99.28, fractional=True, max_position_pct=30)
+        p = self._plan()
+        s = size.size_trade(p, c, account_value=98.44, held_value=10.0, today=TODAY)
+        self.assertEqual(s["bound_by"], "position cap")
+        self.assertLessEqual(s["cost"] + 10.0, 98.44 * 0.30 + 0.005)
+        order = size.bracket_order(s)
+        portfolio = {"cash": 88.44, "positions": [
+            {"ticker": "EXP", "shares": 1, "lots": [{"date": TODAY, "shares": 1, "cost": 10.0}]}]}
+        res = check.check([order], c, portfolio=portfolio, prices={"EXP": 10.0}, now=check.parse_now(NOW))
+        self.assertEqual(res["results"][0]["verdict"], "PASS", res["results"][0]["reasons"])
+        self.assertNotIn("position:", " ".join(res["results"][0]["reasons"]))
+
+    def test_cli_reads_the_live_account(self):
+        c = cfg(budget=99.28, fractional=True, max_position_pct=30)
+        p = self._plan()
+        with tempfile.TemporaryDirectory() as d:
+            cfg_path = os.path.join(d, "config.json")
+            plan_path = os.path.join(d, "plan.json")
+            pf_path = os.path.join(d, "portfolio.json")
+            with open(cfg_path, "w") as fh:
+                json.dump(c, fh)
+            with open(plan_path, "w") as fh:
+                json.dump(p, fh)
+            with open(pf_path, "w") as fh:
+                json.dump({"cash": 98.44, "positions": []}, fh)
+            code, text, err = run(["--plan", plan_path, "--config", cfg_path, "--portfolio", pf_path,
+                                   "--now", NOW, "--json"])
+            self.assertEqual(code, 0, err)
+            sizing = json.loads(text)["sizing"]
+            self.assertLessEqual(sizing["cost"], 98.44 * 0.30 + 0.005)
+            self.assertEqual(sizing["bound_by"], "position cap")
+            self.assertAlmostEqual(sizing["cap_basis"], 98.44, places=2)
 
 
 if __name__ == "__main__":

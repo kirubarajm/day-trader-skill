@@ -6,13 +6,15 @@ description: >-
   stocks, ordinary shares and ADRs from Nasdaq Trader's symbol directories,
   runs a pre-market scan of daily closes (20-day closing-high breakout, bull
   flag, reclaimed the 20-day average, oversold, oversold bounce) and an
-  intraday opening-range breakout scan on 5-minute bars, then writes
+  intraday opening-range breakout scan on 5-minute bars, and an optional
+  pre-market high candidate scan (off unless premarket_breakout_enabled is
+  true), then writes
   trader/watchlist.json for trader-news and trader-entry. Free Yahoo data,
   bar by bar. Use when the user says "scan the market", "find me setups",
   "what is breaking out", "opening range breakouts", "scan for bull flags",
   "oversold stocks", "pre-market scan", "build my watchlist", "what should I
   look at today", or at the start of a trading day before /trader-news.
-argument-hint: "[universe | daily | orb] [--at HH:MM]"
+argument-hint: "[universe | daily | orb | premarket] [--at HH:MM]"
 ---
 
 # trader-scanner
@@ -33,6 +35,7 @@ python3 "${CLAUDE_SKILL_DIR}/scan.py" daily --symbols TSLA,NVDA,AMD  # or --watc
 python3 "${CLAUDE_SKILL_DIR}/scan.py" orb                            # after 9:50 AM ET -> trader/watchlist.json
 python3 "${CLAUDE_SKILL_DIR}/scan.py" orb --at 10:15                 # cut the clock at 10:15 AM ET
 python3 "${CLAUDE_SKILL_DIR}/scan.py" orb --watchlist trader/watchlist.json --json
+python3 "${CLAUDE_SKILL_DIR}/scan.py" premarket --enable --symbols TSLA,NVDA
 ```
 
 Flags: `--min-price 5` and `--min-volume` (daily 1,000,000, orb 0),
@@ -48,7 +51,7 @@ reason is one plain line).
 | --- | --- |
 | `trader/universe.txt` | written by `universe`: one `SYMBOL\|Name` a line, read by `daily` and `orb` |
 | `trader/watchlist.json` | written by `daily` and `orb`: `mode`, `as_of`, `universe`, `scanned`, `failed`, `hits[]`. trader-news and trader-entry read `hits[].symbol` |
-| `trader/config.json` | read by `orb`: `no_entries_after` (default 15:30) and `max_confirm` (default 200 when the key is absent) |
+| `trader/config.json` | read by `orb`: `no_entries_after` (default 15:30) and `max_confirm` (default 200 when the key is absent). Read by `premarket`: `premarket_breakout_enabled` (false), `premarket_min_volume` (100000), `premarket_min_gap_pct` (1) |
 
 ## The universe
 
@@ -131,6 +134,33 @@ bar counts only once it is complete (start + 5 minutes). Before 9:50 AM, on a
 weekend or holiday, after the close, or after `no_entries_after` (an expired
 setup) it prints one plain line and writes nothing. The 1:00 PM early closes
 are in the calendar.
+
+## The pre-market high scan (off by default)
+
+`premarket` lists candidates for a long that buys the first regular-session
+5-minute close above the pre-market high. It does not run unless
+`premarket_breakout_enabled` is true in `trader/config.json`, or you pass
+`--enable`. A missing key stays false, so a morning routine that does not
+call this command is unchanged. Trader owns the routine; this skill does not
+edit it. When the key is on, the routine would run `scan.py premarket` once
+pre-market bars exist (the first 5-minute bar closes at 4:05 ET), then hand
+a symbol to `/trader-entry --setup premarket_high`.
+
+Each symbol is one Yahoo v8 chart with `includePrePost=true` (5-minute bars).
+Pre-market is 4:00 to 9:30 ET the same day: the high, the low and the summed
+volume of those bars. A symbol with no completed pre-market bars is skipped
+and the reason is written on the watchlist (`skipped[]`). The rest have to
+clear `--min-price` (5) on the last pre-market price, `premarket_min_volume`
+(100000 shares) and `premarket_min_gap_pct` (1: last pre-market price versus
+the prior close, in percent). Hits are largest gap first, then pre-market
+volume. At most `max_confirm` symbols are fetched (the first in the list; 0
+fetches all). This is a candidate list. The entry itself is the first
+regular bar that closes above `pm_high`, from about 9:35, and that is
+`/trader-entry`, not this scan.
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/scan.py" premarket --enable --symbols TSLA,NVDA --now "2026-10-19 09:20"
+```
 
 ## Data and limits
 

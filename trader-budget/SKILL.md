@@ -82,7 +82,8 @@ If `trader/config.json` does not exist, copy `config.example.json` into
   dollar caps. Reward:risk from that price to the original target has to meet `min_reward_risk`.
   The time machine is replayed from the live price (`--chart` is the 5-minute bars) and the
   target-first rate has to beat 1/(1+R). A stale signal also has to still be above the breakout,
-  the opening-range high or the plan's level. A live price more than `max_chase_pct` past the
+  the opening-range high or the plan's level. For a pre-market high breakout
+  the breakout level is the pre-market high. A live price more than `max_chase_pct` past the
   entry is skipped with no recheck. A fresh price at or below the plan stop is a hard block.
   The result and the reason are printed and stored on the plan and on the order.
 - The day limits trader-risk enforces: **max_daily_loss_usd** (150), **max_trades_per_day** (3),

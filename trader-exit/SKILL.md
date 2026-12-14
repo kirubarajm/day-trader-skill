@@ -4,7 +4,7 @@ description: >-
   Exit Planner. Sets your stop and your target before you enter, so you know
   when to get out. Reads the entry from trader-entry (or a price you give),
   puts the stop at the opening-range midpoint by default (or the range low,
-  your price, a percent, or a multiple of the ATR), rounds it down to the
+  the tighter pre-market stop, your price, a percent, or a multiple of the ATR), rounds it down to the
   cent, and sets the target at 2R (or 1R, or your price). Refuses a stop at or
   above the entry, a target at or below it, or a stop too tight to survive the
   spread, and says why. Writes trader/plan.json for the Time Machine, the
@@ -12,7 +12,7 @@ description: >-
   "where's my stop", "set my stop and target", "plan the exit", "when do I get
   out", "stop loss", "what's my R", "risk reward", or right after
   /trader-entry triggers, before /trader-timemachine.
-argument-hint: "[--stop or-mid|or-low|price:X|pct:X|atr:K] [--target 2R|1R|price:X]"
+argument-hint: "[--stop or-mid|or-low|pm-tighter|trigger-low|pm-buffer|price:X|pct:X|atr:K] [--target 2R|1R|price:X]"
 ---
 
 # trader-exit
@@ -31,6 +31,7 @@ python3 "${CLAUDE_SKILL_DIR}/exit.py" plan                          # trader/ent
 python3 "${CLAUDE_SKILL_DIR}/exit.py" plan --stop or-mid --target 1R --write
 python3 "${CLAUDE_SKILL_DIR}/exit.py" plan --stop atr:1.5           # needs the session's bars (Yahoo or --offline)
 python3 "${CLAUDE_SKILL_DIR}/exit.py" plan --symbol TSLA --entry 364.18 --or-high 362.18 --or-low 354.47
+python3 "${CLAUDE_SKILL_DIR}/exit.py" plan --setup premarket_high --symbol AAA --entry 112.40 --pm-high 112 --trigger-low 110.50
 python3 "${CLAUDE_SKILL_DIR}/exit.py" show                          # the current trader/plan.json
 ```
 
@@ -56,8 +57,36 @@ level`, `--offline FILE` (a saved Yahoo chart JSON for an ATR stop).
 | `price:X` | your price |
 | `pct:X` | X percent under the entry |
 | `atr:K` | K times the 14-bar ATR under the entry, on the session's bars up to the entry bar. With fewer than 14 bars by then it averages all of them and says so |
+| `pm-tighter` | the default for a pre-market high breakout. See below |
+| `trigger-low` | the low of the trigger bar, rounded down |
+| `pm-buffer` | the pre-market high minus `premarket_stop_buffer_pct` |
 
 A level setup has no opening range to lean on, so it needs a stop you name.
+
+## Pre-market high stop
+
+For `setup` `premarket_high`, the default stop is `premarket_stop_rule`
+(`tighter` when the key is missing). The buffer is
+`premarket_stop_buffer_pct` (0.15). The minimum distance is
+`premarket_min_stop_pct` (0.10), a percent of the entry.
+
+`tighter` takes the higher of two stops (closer to the entry, less risk):
+
+1. The low of the trigger bar, rounded down to the cent.
+2. The pre-market high minus the buffer percent, rounded down.
+
+If that stop is closer to the entry than the minimum distance, it is moved
+down to `entry * (1 - premarket_min_stop_pct/100)`, rounded down. A stop
+inside 0.05% of the price is still refused: it would not survive the spread.
+
+`trigger-low` and `pm-buffer` use only that one price. They do not apply the
+minimum-distance widen.
+
+The target is the usual one. The default is 2R. If `min_reward_risk` in the
+config is higher than 2, the default target is that multiple instead. Pass
+`--target 1R` or `price:X` to override. trader-risk still enforces
+`min_reward_risk`. The plan stores `level` as the pre-market high so a later
+live-price recheck treats that high as the breakout level.
 
 - **Rounding.** The stop rounds AWAY from the entry to the cent (down, for a
   long). Risk = entry minus stop. Target = entry + R x risk, rounded half up

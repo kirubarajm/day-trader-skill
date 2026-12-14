@@ -8,6 +8,7 @@ It never places an order.
     python3 exit.py plan --symbol TSLA --entry 364.18 --or-high 362.18 --or-low 354.47
     python3 exit.py plan --stop atr:1.5 --offline TSLA.json # ATR needs the session's bars
     python3 exit.py plan --symbol NVDA --entry 190.25 --setup level --stop pct:1
+    python3 exit.py plan --setup premarket_high --pm-high 112 --trigger-low 110.50 --entry 112.40
     python3 exit.py show                                    # the current trader/plan.json
 
 Stops (a long's stop rounds DOWN to the cent, away from the entry):
@@ -18,6 +19,12 @@ Stops (a long's stop rounds DOWN to the cent, away from the entry):
   atr:K      K times the 14-bar ATR under the entry, on the session's bars up
              to the entry bar (--offline FILE or Yahoo). With fewer than 14
              bars by then it averages all of them and says so.
+  pm-tighter the default for a pre-market high breakout: the tighter of the
+             trigger bar's low and the pre-market high minus
+             premarket_stop_buffer_pct, but not closer to the entry than
+             premarket_min_stop_pct
+  trigger-low  the low of the trigger bar
+  pm-buffer    the pre-market high minus premarket_stop_buffer_pct
   A level setup has no opening-range default: give a stop.
 
 Targets (round half up to the cent):
@@ -54,7 +61,19 @@ UA = "Mozilla/5.0 (compatible; day-trader-skill/2.0; +https://github.com/Jakesch
 BACKOFF = 5.0
 HOSTS = ("query2", "query1")
 INTERVALS = {"1m": 60, "5m": 300}
-DEFAULTS = {"flat_by": "15:55", "min_reward_risk": 1.0}
+DEFAULTS = {
+    "flat_by": "15:55",
+    "min_reward_risk": 1.0,
+    # Pre-market high breakout only. Missing keys use these. They do not change orb or level.
+    "premarket_stop_rule": "tighter",
+    "premarket_stop_buffer_pct": 0.15,
+    "premarket_min_stop_pct": 0.10,
+}
+PM_RULE_TEXT = {
+    "tighter": "pm-tighter", "pm_tighter": "pm-tighter", "pm-tighter": "pm-tighter",
+    "trigger_low": "trigger-low", "trigger-low": "trigger-low",
+    "pm_buffer": "pm-buffer", "pm-buffer": "pm-buffer",
+}
 ATR_BARS = 14
 MIN_RISK_PCT = Decimal("0.05")     # risk under 0.05% of the price is inside the spread's noise
 CENT = Decimal("0.01")
@@ -237,9 +256,15 @@ def parse_stop(text):
         return "or_mid", None
     if t in ("or-low", "or_low", "low"):
         return "or_low", None
+    if t in ("pm-tighter", "pm_tighter", "tighter", "premarket"):
+        return "pm_tighter", None
+    if t in ("trigger-low", "trigger_low"):
+        return "trigger_low", None
+    if t in ("pm-buffer", "pm_buffer"):
+        return "pm_buffer", None
     m = re.match(r"^(price|pct|atr):\s*\$?([0-9][0-9,]*\.?[0-9]*)$", t)
     if not m:
-        raise PlanError("--stop is or-mid, or-low, price:X, pct:X or atr:K (got %r)" % text)
+        raise PlanError("--stop is or-mid, or-low, pm-tighter, trigger-low, pm-buffer, price:X, pct:X or atr:K (got %r)" % text)
     kind, val = m.group(1), D(m.group(2), "--stop")
     if val <= 0:
         raise PlanError("--stop %s needs a number above 0" % kind)
@@ -267,14 +292,113 @@ def r_label(r):
     return "%sR (%s times the risk)" % (num(r), WORDS.get(n, num(r)))
 
 
+def _pm_pct(v, name):
+    x = D(v, name)
+    if x < 0 or x >= 100:
+        raise PlanError("%s must be at least 0 and under 100, got %s" % (name, num(x)))
+    return x
+
+
+def premarket_stop_parts(entry, rule, trigger_low, pm_high, buffer_pct=None, min_stop_pct=None):
+    """(stop, label, detail) for a long pre-market high breakout.
+
+    pm_tighter (the default): the higher of the trigger-bar low and the
+    pre-market high minus buffer_pct (tighter means closer to the entry, less
+    risk). If that stop is closer than min_stop_pct of the entry, it is moved
+    down to that minimum distance. trigger_low and pm_buffer use only that one
+    candidate and do not apply the minimum-distance widen (the 0.05% floor
+    still refuses a stop inside the spread).
+    """
+    e = cents(entry)
+    if e <= 0:
+        raise PlanError("the entry price must be above $0")
+    if buffer_pct is None:
+        buffer_pct = DEFAULTS["premarket_stop_buffer_pct"]
+    if min_stop_pct is None:
+        min_stop_pct = DEFAULTS["premarket_min_stop_pct"]
+    buf = _pm_pct(buffer_pct, "premarket_stop_buffer_pct")
+    mind = _pm_pct(min_stop_pct, "premarket_min_stop_pct")
+    cands = []
+    if trigger_low is not None:
+        tl = floor_cents(trigger_low)
+        if 0 < tl < e:
+            bit = "rounded down" if tl != D(trigger_low) else "on the cent"
+            cands.append(("trigger_low", tl, "trigger-bar low",
+                          "trigger-bar low %s, %s" % (money(tl), bit)))
+    if pm_high is not None:
+        ph = cents(pm_high)
+        raw = ph * (1 - buf / Decimal(100))
+        bs = floor_cents(raw)
+        if 0 < bs < e:
+            cands.append(("pm_buffer", bs, "pre-market high minus %s%%" % num(buf),
+                          "pre-market high %s minus %s%% = %s, rounded down" % (money(ph), num(buf), num(raw))))
+    if rule == "trigger_low":
+        picked = [c for c in cands if c[0] == "trigger_low"]
+        if not picked:
+            raise PlanError("a trigger-low stop needs the trigger bar's low under the entry %s" % money(e))
+        return picked[0][1], picked[0][2], picked[0][3]
+    if rule == "pm_buffer":
+        picked = [c for c in cands if c[0] == "pm_buffer"]
+        if not picked:
+            raise PlanError("a pm-buffer stop needs the pre-market high, and the stop has to sit under the entry %s"
+                            % money(e))
+        return picked[0][1], picked[0][2], picked[0][3]
+    if rule != "pm_tighter":
+        raise PlanError("unknown pre-market stop rule %r" % rule)
+    if trigger_low is None or pm_high is None:
+        raise PlanError("the tighter pre-market stop needs the trigger bar's low and the pre-market high")
+    if not cands:
+        raise PlanError("the pre-market stop is at or above the entry %s: a long's stop goes under the entry" % money(e))
+    top = max(c[1] for c in cands)
+    tied = [c for c in cands if c[1] == top]
+    stop, label, detail = top, tied[0][2], tied[0][3]
+    if len(tied) > 1:
+        label = "tighter of the trigger-bar low and the pre-market high minus %s%%" % num(buf)
+        detail = "both stops are %s" % money(stop)
+    closest = floor_cents(e * (1 - mind / Decimal(100)))
+    if mind > 0 and stop > closest:
+        if closest >= e or closest <= 0:
+            raise PlanError("premarket_min_stop_pct %s leaves no stop under the entry %s" % (num(mind), money(e)))
+        detail = ("the tighter stop %s was closer than the minimum distance of %s%%; stop set to %s"
+                  % (money(stop), num(mind), money(closest)))
+        stop = closest
+        label = "minimum distance %s%% under the entry" % num(mind)
+    return stop, label, detail
+
+
+def premarket_rule_text(cfg):
+    raw = str((cfg or {}).get("premarket_stop_rule") or "tighter").strip().lower()
+    if raw not in PM_RULE_TEXT:
+        raise PlanError("premarket_stop_rule is tighter, trigger_low or pm_buffer (got %r)" % raw)
+    return PM_RULE_TEXT[raw]
+
+
+def default_target_text(cfg, setup):
+    """2R, the usual target. A pre-market plan uses min_reward_risk when that is higher than 2."""
+    if setup != "premarket_high":
+        return "2R"
+    raw = (cfg or {}).get("min_reward_risk")
+    try:
+        r = float(raw) if raw not in (None, "") else 1.0
+    except (TypeError, ValueError):
+        r = 1.0
+    if r < 2:
+        r = 2.0
+    if abs(r - round(r)) < 1e-9:
+        return "%dR" % int(round(r))
+    return "%sR" % num(D(r))
+
+
 def compute(entry, stop_rule, stop_param, target_rule, target_param, or_high=None, or_low=None,
-            atr=None, atr_bars=None):
+            atr=None, atr_bars=None, pm_high=None, trigger_low=None, buffer_pct=None, min_stop_pct=None):
     """The stop, the target and the risk, in exact cents. Raises PlanError with the reason."""
     e = cents(entry)
     if e <= 0:
         raise PlanError("the entry price must be above $0")
     detail = ""
-    if stop_rule in ("or_mid", "or_low"):
+    if stop_rule in ("pm_tighter", "trigger_low", "pm_buffer"):
+        raw, label, detail = premarket_stop_parts(entry, stop_rule, trigger_low, pm_high, buffer_pct, min_stop_pct)
+    elif stop_rule in ("or_mid", "or_low"):
         if or_high is None or or_low is None:
             raise PlanError("an %s stop needs the opening range (--or-high and --or-low)" % stop_rule.replace("_", "-"))
         oh, ol = cents(or_high), cents(or_low)
@@ -537,7 +661,8 @@ def gather(a):
             raise PlanError("give both --or-high and --or-low, or neither")
         info = {"symbol": a.symbol.upper(), "entry": a.entry, "setup": a.setup or ("orb" if a.or_high is not None else "level"),
                 "date": a.date, "entry_time": a.time, "entry_bar": a.entry_bar, "interval": a.interval or "5m",
-                "or_high": a.or_high, "or_low": a.or_low, "or_minutes": a.or_minutes, "source": "flags"}
+                "or_high": a.or_high, "or_low": a.or_low, "or_minutes": a.or_minutes, "source": "flags",
+                "pm_high": a.pm_high, "pm_low": a.pm_low, "pm_volume": a.pm_volume, "trigger_low": a.trigger_low}
     else:
         path = a.from_path or "trader/entry.json"
         doc = read_json(path, "entry (run /trader-entry first, or give --symbol and --entry)")
@@ -547,6 +672,7 @@ def gather(a):
             raise PlanError("%s says %s is %s, not triggered: plan once it triggers, or give --entry PRICE to plan ahead"
                             % (path, doc.get("symbol"), doc.get("status") or "unknown"))
         orr = doc.get("opening_range") or {}
+        pm = doc.get("premarket") if isinstance(doc.get("premarket"), dict) else {}
         info = {"symbol": str(doc.get("symbol") or "").upper(), "entry": a.entry if a.entry is not None else doc.get("price"),
                 "setup": a.setup or doc.get("setup") or "orb", "date": a.date or doc.get("date"),
                 "entry_time": a.time or (doc.get("time") if a.entry is None else None),
@@ -554,9 +680,15 @@ def gather(a):
                 "interval": a.interval or doc.get("interval") or "5m",
                 "or_high": a.or_high if a.or_high is not None else orr.get("high"),
                 "or_low": a.or_low if a.or_low is not None else orr.get("low"),
-                "or_minutes": orr.get("minutes") or a.or_minutes, "source": path}
+                "or_minutes": orr.get("minutes") or a.or_minutes, "source": path,
+                "pm_high": a.pm_high if a.pm_high is not None else (pm.get("high") if pm.get("high") is not None else doc.get("level")),
+                "pm_low": a.pm_low if a.pm_low is not None else pm.get("low"),
+                "pm_volume": a.pm_volume if a.pm_volume is not None else pm.get("volume"),
+                "trigger_low": a.trigger_low if a.trigger_low is not None else doc.get("trigger_bar_low")}
         if not info["symbol"] or info["entry"] is None:
             raise PlanError("%s has no symbol or price" % path)
+    if info.get("setup"):
+        info["setup"] = str(info["setup"]).replace("-", "_")
     if info["interval"] not in INTERVALS:
         raise PlanError("interval is 5m or 1m")
     return info
@@ -567,12 +699,15 @@ def build_plan(a, now_utc):
     cfg = read_config(a.config)
     stop_text = a.stop
     if not stop_text:
-        if info["setup"] != "orb":
+        if info["setup"] == "premarket_high":
+            stop_text = premarket_rule_text(cfg)
+        elif info["setup"] != "orb":
             raise PlanError("a %s setup has no opening-range stop to default to: give --stop price:X, pct:X or atr:K"
                             % info["setup"])
-        stop_text = "or-mid"
+        else:
+            stop_text = "or-mid"
     stop_rule, stop_param = parse_stop(stop_text)
-    target_rule, target_param = parse_target(a.target or "2R")
+    target_rule, target_param = parse_target(a.target or default_target_text(cfg, info["setup"]))
     day = None
     if info["date"]:
         try:
@@ -591,7 +726,8 @@ def build_plan(a, now_utc):
                             % (info["interval"], info["symbol"], day, len(bars)))
         atr, atr_n = atr_of(bars)
     c = compute(info["entry"], stop_rule, stop_param, target_rule, target_param, info["or_high"], info["or_low"],
-                atr, atr_n)
+                atr, atr_n, pm_high=info.get("pm_high"), trigger_low=info.get("trigger_low"),
+                buffer_pct=cfg.get("premarket_stop_buffer_pct"), min_stop_pct=cfg.get("premarket_min_stop_pct"))
     flat_by, flat_note = resolve_flat_by(day, a.flat_by, cfg, entry_time)
     orr = None
     if info["or_high"] is not None and info["or_low"] is not None:
@@ -605,6 +741,17 @@ def build_plan(a, now_utc):
             "target": float(c["target"]), "target_r": float(c["target_r"]), "target_label": c["target_label"],
             "risk_per_share": float(c["risk"]), "reward_risk": float(c["reward_risk"]), "flat_by": flat_by,
             "stop_detail": c["stop_detail"], "created_at": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"), "note": NOTE}
+    if info["setup"] == "premarket_high" and info.get("pm_high") is not None:
+        plan["level"] = float(cents(info["pm_high"]))
+        plan["premarket"] = {
+            "high": float(cents(info["pm_high"])),
+            "low": None if info.get("pm_low") is None else float(cents(info["pm_low"])),
+            "volume": None if info.get("pm_volume") is None else int(info["pm_volume"]),
+        }
+        plan["premarket_stop_buffer_pct"] = float(D(cfg.get("premarket_stop_buffer_pct")))
+        plan["premarket_min_stop_pct"] = float(D(cfg.get("premarket_min_stop_pct")))
+        if info.get("trigger_low") is not None:
+            plan["trigger_bar_low"] = float(floor_cents(info["trigger_low"]))
     if atr is not None:
         plan["atr"] = round(atr, 4)
         plan["atr_bars"] = atr_n
@@ -626,7 +773,8 @@ def build_plan(a, now_utc):
 
 def describe(plan):
     day = datetime.date.fromisoformat(plan["date"])
-    setup = {"orb": "opening-range breakout", "level": "close above a level"}.get(plan["setup"], plan["setup"])
+    setup = {"orb": "opening-range breakout", "level": "close above a level",
+             "premarket_high": "pre-market high breakout"}.get(plan["setup"], plan["setup"])
     e = D(plan["entry"])
     risk = D(plan["risk_per_share"])
     pct = (risk / e * 100).quantize(CENT, rounding=ROUND_HALF_UP)
@@ -767,13 +915,18 @@ def main(argv=None):
     p.add_argument("--or-high", type=float)
     p.add_argument("--or-low", type=float)
     p.add_argument("--or-minutes", type=int, default=15)
-    p.add_argument("--setup", choices=["orb", "level"])
+    p.add_argument("--setup", choices=["orb", "level", "premarket_high", "premarket-high"])
+    p.add_argument("--pm-high", type=float, help="pre-market high (the breakout level)")
+    p.add_argument("--pm-low", type=float, help="pre-market low")
+    p.add_argument("--pm-volume", type=int, help="pre-market share volume")
+    p.add_argument("--trigger-low", type=float, help="low of the trigger bar")
     p.add_argument("--date", help="session date YYYY-MM-DD (default: the entry's, or today)")
     p.add_argument("--time", help="entry time, e.g. 10:15 AM")
     p.add_argument("--entry-bar", type=int)
     p.add_argument("--interval", choices=["5m", "1m"])
     p.add_argument("--side", default="buy", choices=["buy", "long", "sell", "short"], help="v2: buy only")
-    p.add_argument("--stop", help="or-mid (orb default), or-low, price:X, pct:X, atr:K")
+    p.add_argument("--stop", help="or-mid (orb default), or-low, pm-tighter (pre-market default), "
+                                  "trigger-low, pm-buffer, price:X, pct:X, atr:K")
     p.add_argument("--target", help="2R (default), 1R, 1.5R, price:X")
     p.add_argument("--flat-by", help="HH:MM New York (default: config flat_by, 15:55)")
     p.add_argument("--config", default="trader/config.json")

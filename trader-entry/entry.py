@@ -16,6 +16,15 @@ Setups (v2 plans longs only):
          above the range high. A wick above the high is not a trigger.
   level  the first completed bar that closes above --level (for example a
          20-day high from trader-scanner).
+  premarket_high
+         the first regular-session 5-minute bar (9:30-16:00 ET) that CLOSES
+         above the pre-market high (the high of extended-hours bars from
+         4:00 to 9:30 ET the same day). The earliest trigger is the 9:30 bar's
+         close, about 9:35. A symbol with no pre-market bars is skipped.
+         Entries stay in the regular session. no_entries_before does not
+         delay this signal (the first bar is the rule); no_entries_after
+         still ends it, and trader-risk still blocks an order before
+         no_entries_before.
   --min-volume-x X  the trigger bar also needs at least X times the average
          volume of the opening-range bars (the 9:30 bar carries the opening
          auction, so 1.0 is already a high bar).
@@ -231,8 +240,11 @@ def yahoo_symbol(sym):
     return sym.upper().replace(".", "-")
 
 
-def chart_path(sym, rng, interval):
-    return "/v8/finance/chart/%s?range=%s&interval=%s" % (yahoo_symbol(sym), rng, interval)
+def chart_path(sym, rng, interval, prepost=False):
+    path = "/v8/finance/chart/%s?range=%s&interval=%s" % (yahoo_symbol(sym), rng, interval)
+    if prepost:
+        path += "&includePrePost=true"
+    return path
 
 
 def chart_range(day, today, interval):
@@ -351,8 +363,9 @@ def offline_file(path, sym):
     return path
 
 
-def get_chart(sym, interval, day=None, offline=None, today=None):
-    """Bars for one ticker, from Yahoo (range=1d for today) or a saved file."""
+def get_chart(sym, interval, day=None, offline=None, today=None, prepost=False):
+    """Bars for one ticker, from Yahoo (range=1d for today) or a saved file.
+    prepost adds includePrePost=true so extended-hours bars are in the answer."""
     sym = sym.upper()
     if offline:
         f = offline_file(offline, sym)
@@ -362,7 +375,7 @@ def get_chart(sym, interval, day=None, offline=None, today=None):
             raise EntryError("could not read %s: %s" % (f, e))
     else:
         today = today or to_eastern(utc_now()).date()
-        text = yahoo_get(chart_path(sym, chart_range(day or today, today, interval), interval))
+        text = yahoo_get(chart_path(sym, chart_range(day or today, today, interval), interval, prepost))
     ch = parse_chart(text, sym)
     if ch["symbol"] != yahoo_symbol(sym):
         raise EntryError("the chart file holds %s, not %s" % (ch["symbol"], sym))
@@ -405,19 +418,52 @@ def early_cutoff(day, t, close_dt):
     return moved if moved.time() > OPEN else close_dt
 
 
+def extended_premarket(chart, day, now_utc, step):
+    """Completed bars from 04:00 inclusive to 09:30 exclusive, New York, oldest first.
+    The 9:25 bar (it closes at 9:30) counts. The 9:30 bar is the regular session."""
+    pm_start = datetime.datetime.combine(day, datetime.time(4, 0))
+    open_dt = datetime.datetime.combine(day, OPEN)
+    now_ts = ts_of(now_utc)
+    dedup = {}
+    for b in chart.get("bars") or []:
+        if b["t"] % step:
+            continue
+        et = to_eastern(utc_of(b["t"]))
+        if et.date() != day or not (pm_start <= et < open_dt):
+            continue
+        if b["t"] + step > now_ts:
+            continue
+        dedup[b["t"]] = dict(b, et=et, end=et + datetime.timedelta(seconds=step))
+    return [dedup[k] for k in sorted(dedup)]
+
+
+def _level_words(setup, lvl):
+    if setup == "orb":
+        return "the range high $%.2f" % lvl
+    if setup == "premarket_high":
+        return "the pre-market high $%.2f" % lvl
+    return "the level $%.2f" % lvl
+
+
 def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=None,
              min_volume_x=None, cfg=None):
     """Pure function: the setup's status at now_utc from one session's bars."""
     cfg = cfg or dict(DEFAULTS)
+    if setup:
+        setup = str(setup).replace("-", "_")
     if interval not in INTERVALS:
         raise EntryError("--interval is 5m or 1m")
     step = INTERVALS[interval]
-    if or_minutes <= 0 or (or_minutes * 60) % step:
+    if setup != "premarket_high" and (or_minutes <= 0 or (or_minutes * 60) % step):
         raise EntryError("--or-minutes must be a whole number of %s bars" % interval)
-    if setup not in ("orb", "level"):
-        raise EntryError("--setup is orb or level")
+    if setup not in ("orb", "level", "premarket_high"):
+        raise EntryError("--setup is orb, level or premarket_high")
     if setup == "level" and level is None:
         raise EntryError("--setup level needs --level PRICE (for example a 20-day high)")
+    if setup == "premarket_high" and level is not None:
+        raise EntryError("a pre-market high breakout takes its level from the extended-hours bars, not --level")
+    if setup == "premarket_high" and interval != "5m":
+        raise EntryError("the pre-market high breakout uses 5-minute bars")
     n_or = or_minutes * 60 // step
     local = to_eastern(now_utc)
     day = local.date()
@@ -474,14 +520,40 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
     res["_bars"] = bars
     res["bars_closed"] = len(bars)
 
+    pm_list, pm_exact = [], None
+    if setup == "premarket_high":
+        pm_list = extended_premarket(chart, day, now_utc, step)
+        if pm_list:
+            pm_exact = max(b["h"] for b in pm_list)
+            res["premarket"] = {
+                "high": r2(pm_exact), "low": r2(min(b["l"] for b in pm_list)),
+                "volume": int(sum(b["v"] for b in pm_list)), "bars": len(pm_list),
+            }
+            prev = chart.get("prev_close")
+            try:
+                prev_f = float(prev) if prev not in (None, "") else 0.0
+            except (TypeError, ValueError):
+                prev_f = 0.0
+            if prev_f > 0:
+                res["premarket"]["prior_close"] = r2(prev_f)
+                res["premarket"]["gap_pct"] = r2(100.0 * (pm_list[-1]["c"] / prev_f - 1.0))
+            res["level"] = r2(pm_exact)
+
     if local < open_dt:
-        res.update(phase="pre-open", reason="the NYSE opens at 9:30%s" % (
-            " and the %d-minute range is set at %s" % (or_minutes, short(or_end)) if setup == "orb" else ""))
+        if setup == "premarket_high" and res.get("premarket"):
+            reason = ("pre-market high is $%.2f from %d bars (4:00-9:30 ET); the first regular bar closes at 9:35"
+                      % (res["level"], res["premarket"]["bars"]))
+        elif setup == "premarket_high":
+            reason = "no completed pre-market bars yet (4:00-9:30 ET); the first regular bar closes at 9:35"
+        else:
+            reason = "the NYSE opens at 9:30%s" % (
+                " and the %d-minute range is set at %s" % (or_minutes, short(or_end)) if setup == "orb" else "")
+        res.update(phase="pre-open", reason=reason)
         return res
 
     or_bars = [b for b in bars if b["slot"] < n_or]
     avg_vol = (sum(b["v"] for b in or_bars) / float(len(or_bars))) if or_bars else None
-    if or_bars:
+    if setup != "premarket_high" and or_bars:
         res["opening_range"] = {"high": r2(max(b["h"] for b in or_bars)), "low": r2(min(b["l"] for b in or_bars)),
                                 "minutes": or_minutes, "bars": len(or_bars), "of": n_or,
                                 "complete": local >= or_end, "avg_volume": int(round(avg_vol))}
@@ -494,6 +566,15 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
             res.update(status="no-data", phase="open", reason="Yahoo sent no bars for the opening range")
             return res
         lvl = max(b["h"] for b in or_bars)
+    elif setup == "premarket_high":
+        if pm_exact is None:
+            res.update(status="no-data", phase="open" if local < close_dt else "after-close",
+                       reason=("no pre-market bars for %s on %s: nothing printed from 4:00 to 9:30 ET, so the "
+                               "pre-market high is unknown and this setup is skipped" % (res["symbol"], day.isoformat())))
+            return res
+        lvl = pm_exact
+        if pm_list:
+            avg_vol = sum(b["v"] for b in pm_list) / float(len(pm_list))
     else:
         lvl = float(level)
     res["level"] = r2(lvl)
@@ -501,7 +582,9 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
     first_slot = n_or if setup == "orb" else 0
     trig, thin = None, []
     for b in bars:
-        if b["slot"] < first_slot or b["end"] < before or b["end"] > cutoff:
+        if b["slot"] < first_slot or b["end"] > cutoff:
+            continue
+        if setup != "premarket_high" and b["end"] < before:
             continue
         if b["c"] > lvl:
             vx = (b["v"] / avg_vol) if avg_vol else None
@@ -517,10 +600,11 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
 
     if trig:
         vx = (trig["v"] / avg_vol) if avg_vol else None
+        above = "the range high" if setup == "orb" else ("the pre-market high" if setup == "premarket_high" else "the level")
         res.update(status="triggered", phase="open" if local < close_dt else "after-close",
-                   reason="the %s bar closed above %s" % (short(trig["et"]), "the range high" if setup == "orb" else "the level"))
+                   reason="the %s bar closed above %s" % (short(trig["et"]), above))
         res["trigger"] = {"time": ampm(trig["end"]), "close_time": hm(trig["end"]), "bar_start": hm(trig["et"]),
-                          "bar_index": trig["slot"], "price": r2(trig["c"]), "close": trig["c"],
+                          "bar_index": trig["slot"], "price": r2(trig["c"]), "close": trig["c"], "low": r2(trig["l"]),
                           "volume": trig["v"], "volume_x": r2(vx), "pct_over": r2(100.0 * (trig["c"] / lvl - 1))}
         res["minutes_since"] = int((local - trig["end"]).total_seconds() // 60)
         if dt and utc_of(dt) < eastern_to_utc(trig["end"]):
@@ -528,9 +612,15 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
                                 % to_eastern(utc_of(dt)).strftime("%H:%M:%S"))
         return res
     if not bars:
+        if setup == "premarket_high" and res.get("forming"):
+            f = res["forming"]
+            res.update(status="waiting", phase="open",
+                       reason="the %s bar is still forming ($%.2f so far, closes %s); the pre-market high is $%.2f"
+                       % (f["bar_start"].lstrip("0") or f["bar_start"], f["price"], f["closes"], res["level"]))
+            return res
         res.update(status="no-data", phase="open", reason="Yahoo sent no bars for %s yet" % day.isoformat())
         return res
-    what = "close above the range high $%.2f" % lvl if setup == "orb" else "close above $%.2f" % lvl
+    what = "close above %s" % _level_words(setup, lvl)
     if local >= cutoff and not (pending and pending["end"] <= cutoff):
         res.update(status="expired", phase="after-close" if local >= close_dt else "after-cutoff",
                    reason="no %s by %s, the last time for a new entry%s" % (
@@ -547,8 +637,7 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
         gap = lvl - last["c"]
         res["reason"] = "last close $%.2f (%s bar), $%.2f %s %s (%+.2f%%)" % (
             last["c"], short(last["et"]), abs(gap), "under" if gap >= 0 else "over",
-            "the range high $%.2f" % lvl if setup == "orb" else "the level $%.2f" % lvl,
-            100.0 * (last["c"] / lvl - 1))
+            _level_words(setup, lvl), 100.0 * (last["c"] / lvl - 1))
     return res
 
 
@@ -561,12 +650,17 @@ def entry_doc(res, now_utc):
     """trader/entry.json, the contract shape (plus a plain-words reason)."""
     t = res.get("trigger") or {}
     orr = res.get("opening_range")
-    return {"created_by": "trader-entry", "symbol": res["symbol"], "setup": res["setup"], "side": "buy",
-            "date": res["date"], "status": res["status"], "time": t.get("time"), "bar_start": t.get("bar_start"),
-            "bar_index": t.get("bar_index"), "price": t.get("price"), "level": res.get("level"),
-            "interval": res["interval"],
-            "opening_range": {"high": orr["high"], "low": orr["low"], "minutes": orr["minutes"]} if orr else None,
-            "source": "yahoo", "checked_at": iso(now_utc), "reason": res.get("reason")}
+    doc = {"created_by": "trader-entry", "symbol": res["symbol"], "setup": res["setup"], "side": "buy",
+           "date": res["date"], "status": res["status"], "time": t.get("time"), "bar_start": t.get("bar_start"),
+           "bar_index": t.get("bar_index"), "price": t.get("price"), "level": res.get("level"),
+           "interval": res["interval"],
+           "opening_range": {"high": orr["high"], "low": orr["low"], "minutes": orr["minutes"]} if orr else None,
+           "source": "yahoo", "checked_at": iso(now_utc), "reason": res.get("reason")}
+    if res.get("premarket"):
+        doc["premarket"] = res["premarket"]
+    if t.get("low") is not None:
+        doc["trigger_bar_low"] = t["low"]
+    return doc
 
 
 def write_json(path, doc):
@@ -588,6 +682,8 @@ SHORT = {"pre-open": "not open", "forming": "forming", "closed": "closed"}
 def setup_name(res):
     if res["setup"] == "orb":
         return "opening-range breakout (%d-minute range)" % res["or_minutes"]
+    if res["setup"] == "premarket_high":
+        return "pre-market high breakout"
     return "close above $%.2f" % res["level"] if res["level"] is not None else "close above a level"
 
 
@@ -600,6 +696,13 @@ def describe(res):
     if res.get("data_time") and res["data_time"] <= res["now"] and res["data_time"][:10] == res["date"]:
         head += ", data to %s" % res["data_time"][11:]
     out = [head]
+    pm = res.get("premarket")
+    if pm:
+        gap = ""
+        if pm.get("gap_pct") is not None:
+            gap = ", gap %+.2f%% vs the prior close" % pm["gap_pct"]
+        out.append("Pre-market 4:00-9:30: high $%.2f, low $%.2f, volume %s (%d bars%s)." % (
+            pm["high"], pm["low"], "{:,}".format(pm["volume"]), pm["bars"], gap))
     orr = res.get("opening_range")
     if orr:
         start = datetime.datetime.strptime(res["opens"], "%H:%M")
@@ -610,10 +713,15 @@ def describe(res):
     label = PHASE_LABEL.get(res["phase"]) or LABEL.get(res["status"], res["status"].upper())
     t = res.get("trigger")
     if t:
+        above = {"orb": "the range high", "premarket_high": "the pre-market high"}.get(res["setup"], "the level")
         out.append("TRIGGERED %s at $%.2f: the %s bar (bar %d) closed above %s $%.2f (%+.2f%%%s)." % (
             t["time"], t["price"], short(datetime.datetime.strptime(t["bar_start"], "%H:%M")), t["bar_index"],
-            "the range high" if res["setup"] == "orb" else "the level", res["level"], t["pct_over"],
+            above, res["level"], t["pct_over"],
             (", %.2fx the range's volume" % t["volume_x"]) if res.get("min_volume_x") and t.get("volume_x") else ""))
+        if (res["setup"] == "premarket_high" and t.get("close_time") and res.get("no_entries_before")
+                and t["close_time"] < res["no_entries_before"]):
+            out.append("The signal is at %s. trader-risk still blocks a new order before %s (no_entries_before)."
+                       % (t["time"], res["no_entries_before"]))
         step = INTERVALS[res["interval"]] // 60
         if res.get("minutes_since", 0) > step and res.get("last"):
             out.append("That was %d minutes ago; the last close is $%.2f (%s bar). A late entry is a different "
@@ -785,24 +893,27 @@ def watch_loop(provider, clock, sleep, emit, opts, every=30, until=None, max_err
 def _opts(a, cfg):
     if a.side in ("sell", "short"):
         raise EntryError("v2 plans longs only: no short entries. Watch for a buy (--side buy) instead.")
-    if a.setup == "orb" and a.level is not None:
-        raise EntryError("--level is for --setup level (an orb's level is its range high)")
+    if a.setup in ("orb", "premarket_high", "premarket-high") and a.level is not None:
+        raise EntryError("--level is for --setup level (an orb's level is its range high; "
+                         "a pre-market high comes from the extended-hours bars)")
     if a.min_volume_x is not None and a.min_volume_x <= 0:
         raise EntryError("--min-volume-x must be above 0")
     if a.level is not None and a.level <= 0:
         raise EntryError("--level must be a price above 0")
-    return {"setup": a.setup, "or_minutes": a.or_minutes, "interval": a.interval, "level": a.level,
+    setup = str(a.setup).replace("-", "_")
+    return {"setup": setup, "or_minutes": a.or_minutes, "interval": a.interval, "level": a.level,
             "min_volume_x": a.min_volume_x, "cfg": cfg}
 
 
 def _load(a, sym, now):
     """(chart, now). An offline file without --now is read as of its own time."""
     real_today = to_eastern(utc_now()).date()
+    prepost = str(getattr(a, "setup", "") or "").replace("-", "_") == "premarket_high"
     if a.offline and now is None:
-        ch = get_chart(sym, a.interval, offline=a.offline)
+        ch = get_chart(sym, a.interval, offline=a.offline, prepost=prepost)
         return ch, (utc_of(ch["data_time"]) if ch.get("data_time") else utc_now())
     now = now or utc_now()
-    return get_chart(sym, a.interval, to_eastern(now).date(), a.offline, real_today), now
+    return get_chart(sym, a.interval, to_eastern(now).date(), a.offline, real_today, prepost), now
 
 
 def cmd_check(a):
@@ -839,8 +950,10 @@ def cmd_watch(a):
         now_fn, sleep_fn = utc_now, _sleep
     real_today = to_eastern(utc_now()).date()
 
+    prepost = str(a.setup).replace("-", "_") == "premarket_high"
+
     def provider(now):
-        return get_chart(sym, a.interval, to_eastern(now).date(), a.offline, real_today)
+        return get_chart(sym, a.interval, to_eastern(now).date(), a.offline, real_today, prepost)
 
     until = None
     if a.until:
@@ -917,7 +1030,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd")
 
     def common(p):
-        p.add_argument("--setup", choices=["orb", "level"], default="orb")
+        p.add_argument("--setup", choices=["orb", "level", "premarket_high", "premarket-high"], default="orb")
         p.add_argument("--or-minutes", type=int, default=15, help="opening range length (default 15)")
         p.add_argument("--interval", choices=["5m", "1m"], default="5m")
         p.add_argument("--level", type=float, help="the price to close above (--setup level)")

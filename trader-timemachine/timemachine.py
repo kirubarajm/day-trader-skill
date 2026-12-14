@@ -639,6 +639,16 @@ def lean(mc):
     return share - even, share, even
 
 
+def beats_breakeven(mc):
+    """(ok, share, breakeven). ok when the target-first share of the replays that
+    hit one side is strictly above 1/(1+R). share is None when nothing hit a side."""
+    lv = lean(mc)
+    if lv is None:
+        return False, None, None
+    gap, share, even = lv
+    return gap > 0, share, even
+
+
 def verdict(mc):
     """One line from the numbers, see the docstring for the thresholds."""
     pt, ps = mc["p_target"], mc["p_stop"]
@@ -674,6 +684,18 @@ def verdict_notes(mc):
     if lv and abs(lv[0]) >= COIN_FLIP and avg is not None and avg != 0 and (avg > 0) != (lv[0] > 0):
         notes.append("Average R is %+.3f all the same: the replays that hit neither pull it the other way." % avg)
     return notes
+
+
+def replay_from_price(text, plan, live_price, now_utc, replays=10000, seed=19, window=2, until=None,
+                      source="live-recheck"):
+    """The same time-machine path, started at a live price instead of the planned entry.
+
+    The plan's stop and target stay. Reward:risk and the replays are measured from
+    the live price. Raises TMError when the chart or the prices cannot be replayed."""
+    raw = dict(plan or {})
+    raw["entry"] = live_price
+    norm = normalize_plan(raw, (plan or {}).get("from") or "live-recheck")
+    return time_machine(text, norm, now_utc, replays, seed, window, until, source)
 
 
 def time_machine(text, plan, now_utc, replays=10000, seed=19, window=2, until=None, source="yahoo"):

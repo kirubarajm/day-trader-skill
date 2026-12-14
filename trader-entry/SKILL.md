@@ -87,7 +87,9 @@ day bar by bar without waiting.
    laptop pauses it, and it catches up, late, when it wakes.
 4. When it triggers, say the time and the price, and that nothing was placed.
    If the trigger is more than a bar old, say that too: a late entry is a
-   different trade.
+   different trade. trader-budget rechecks it from the live price before the
+   setup counts toward split sizing or an order is written. It does not skip
+   on age alone.
 5. Hand off to `/trader-exit` to set the stop and the target BEFORE anything
    is bought.
 

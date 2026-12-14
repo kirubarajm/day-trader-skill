@@ -453,6 +453,9 @@ def risk_verdict(risk, fp, today):
 
 def status_of(order, risk, state, today):
     """(ready, label, risk_result)"""
+    if str(order.get("status") or "").lower() in ("void", "closed"):
+        why = order.get("void_reason") or "the position is gone"
+        return False, "VOID: this ticket is closed (%s) and must not be sent" % why, None
     fp = fingerprint(order)
     rv, why = risk_verdict(risk, fp, today)
     if rv is None:
@@ -809,25 +812,41 @@ def _portfolio_from_broker(broker, previous, cfg):
     return pf
 
 
-def sync_from_broker(portfolio_path, state_path, broker, cfg, now, today, plan_path=None):
+def _entry_loss(plan_path, orders_path, symbol, qty, price):
+    """Planned max loss for a buy fill, from the sized order or the plan file."""
+    plan = plan_for_symbol(plan_path, symbol) if plan_path else {}
+    order = entry_order_for(orders_path, symbol)
+    return max_loss_for_entry(plan, qty, price, order)
+
+
+def sync_from_broker(portfolio_path, state_path, broker, cfg, now, today, plan_path=None, orders_path=None):
     """Update the portfolio and the fill log from a saved broker snapshot.
 
-    Every filled buy and sell in the snapshot is logged once. Cash and positions
-    are replaced with the snapshot when it carries them. Nothing here calls a broker."""
+    Every filled buy and sell in the snapshot is logged once. A buy is logged
+    with its planned max loss (shares x |sized entry - stop|) so trader-risk
+    can count it. Cash and positions are replaced with the snapshot when it
+    carries them. A snapshot that lists positions and no longer holds a symbol
+    closes that symbol's live plan and voids its flatten ticket.
+    Nothing here calls a broker."""
     if not isinstance(broker, dict):
         raise TicketError("broker data must be a JSON object (a saved snapshot, not a live call)")
     previous = read_json(portfolio_path, "portfolio", required=False)
     state = load_state(state_path)
     fills = _broker_fills(broker)
     for fill in fills:
+        loss = None
+        if fill["side"] == "buy":
+            loss = _entry_loss(plan_path, orders_path, fill["symbol"], fill["qty"], fill["price"])
         if already_logged(state, fill["symbol"], fill["side"], fill["qty"], fill["price"], today, fill.get("id")):
+            if loss is not None:
+                stamp_entry_max_loss(state_path, today, fill["symbol"], loss)
             continue
         realized = fill.get("realized_loss")
         if realized is None and fill["side"] == "sell":
             realized = sell_realized_loss(previous, fill["symbol"], fill["qty"], fill["price"])
         kind = "entry" if fill["side"] == "buy" else "exit"
         log_fill(state_path, now, today, fill["symbol"], fill["side"], fill["qty"], fill["price"],
-                 kind, realized, None, fill.get("id"))
+                 kind, realized, loss, fill.get("id"))
         state = load_state(state_path)
     pf = _portfolio_from_broker(broker, previous, cfg)
     if pf is not None:
@@ -837,16 +856,206 @@ def sync_from_broker(portfolio_path, state_path, broker, cfg, now, today, plan_p
     if plan_path:
         for fill in fills:
             held = shares_held(pf, fill["symbol"])
-            set_plan_status(plan_path, fill["symbol"], "live" if held > 1e-9 else "closed")
+            if held > 1e-9:
+                set_plan_status(plan_path, fill["symbol"], "live")
+            else:
+                set_plan_status(plan_path, fill["symbol"], "closed")
+                void_flatten_tickets(orders_path, fill["symbol"], "position closed")
+        listed = "positions" in broker or "equity_positions" in broker
+        close_gone_positions(plan_path, orders_path, pf, listed)
     return pf
 
 
-def _mark_plan_for_fill(plan_path, symbol, side, portfolio):
+def _mark_plan_for_fill(plan_path, symbol, side, portfolio, orders_path=None):
     held = shares_held(portfolio, symbol)
     if str(side).lower() == "buy" or held > 1e-9:
         set_plan_status(plan_path, symbol, "live")
     else:
         set_plan_status(plan_path, symbol, "closed")
+        void_flatten_tickets(orders_path, symbol, "position closed")
+
+
+def planned_max_loss(qty, entry, stop):
+    """shares x |entry - stop|, in dollars, or None. The entry is the sized entry."""
+    q, e, s = _f(qty), _f(entry), _f(stop)
+    if q is None or e is None or s is None or q <= 0:
+        return None
+    return round(q * int(round(abs(e - s) * 100)) / 100.0, 2)
+
+
+def entry_order_for(orders_path, symbol):
+    """The buy order whose plan carries the sized entry and stop, or None."""
+    if not orders_path or not os.path.isfile(orders_path):
+        return None
+    try:
+        doc = read_json(orders_path, "orders", required=False)
+    except TicketError:
+        return None
+    if not isinstance(doc, dict):
+        return None
+    symbol = str(symbol or "").upper()
+    for order in doc.get("orders") or []:
+        if str(order.get("symbol") or "").upper() != symbol:
+            continue
+        if str(order.get("side") or "").lower() != "buy":
+            continue
+        plan = order.get("plan") if isinstance(order.get("plan"), dict) else None
+        if plan and _f(plan.get("stop")) and _f(plan.get("entry")):
+            return order
+    return None
+
+
+def max_loss_for_entry(plan, qty, fill_price=None, order=None):
+    """Planned max loss for an entry fill: shares x |sized entry - stop|.
+
+    The sized entry is the order's plan entry when that order was sized,
+    else the plan file's entry, else the fill price."""
+    src = order.get("plan") if isinstance(order, dict) and isinstance(order.get("plan"), dict) else {}
+    if not src and isinstance(plan, dict):
+        src = plan
+    entry = _f(src.get("entry"))
+    stop = _f(src.get("stop"))
+    if stop is None and isinstance(plan, dict):
+        stop = _f(plan.get("stop"))
+    if entry is None and isinstance(plan, dict):
+        entry = _f(plan.get("entry"))
+    if entry is None:
+        entry = _f(fill_price)
+    explicit = _f(src.get("max_loss")) if src else None
+    sized_qty = _f(order.get("qty")) if isinstance(order, dict) else None
+    if explicit is not None and sized_qty is not None and abs(sized_qty - float(qty)) <= 1e-6:
+        return round(explicit, 2)
+    return planned_max_loss(qty, entry, stop)
+
+
+def _entry_rec(rec):
+    kind = rec.get("kind")
+    if kind:
+        return kind == "entry"
+    return str(rec.get("side") or "").lower() == "buy"
+
+
+def stamp_entry_max_loss(state_path, today, symbol, loss):
+    """Fill in a missing max_loss on today's entry rows so the daily limit counts it."""
+    if loss is None or not state_path:
+        return
+    state = load_state(state_path)
+    symbol = str(symbol or "").upper()
+    changed = False
+    for rec in state.get("orders") or []:
+        if rec_day(rec) != today or str(rec.get("symbol") or "").upper() != symbol:
+            continue
+        if not _entry_rec(rec) or rec.get("max_loss") is not None:
+            continue
+        if rec.get("status") not in ("approved", "placed", "filled"):
+            continue
+        rec["max_loss"] = round(float(loss), 2)
+        changed = True
+    if changed:
+        write_json(state_path, state)
+
+
+def is_flatten_ticket(order, doc=None):
+    """A proposed sell that closes the day trade. An entry bracket is not one."""
+    if not isinstance(order, dict) or str(order.get("side") or "").lower() != "sell":
+        return False
+    if is_bracket(order):
+        return False
+    if order.get("flatten"):
+        return True
+    why = str(order.get("why") or "").lower()
+    src = str((doc or {}).get("source") or "").lower()
+    note = str((doc or {}).get("note") or "").lower()
+    return "flat by" in why or "flatten" in src or "flatten ticket" in note
+
+
+def void_flatten_tickets(orders_path, symbol, reason):
+    """Mark an open flatten ticket for this symbol void so it cannot be sent later."""
+    if not orders_path or not symbol or not os.path.isfile(orders_path):
+        return []
+    try:
+        doc = read_json(orders_path, "orders", required=False)
+    except TicketError:
+        return []
+    if not isinstance(doc, dict):
+        return []
+    symbol = str(symbol).upper()
+    voided = []
+    for order in doc.get("orders") or []:
+        if str(order.get("symbol") or "").upper() != symbol or not is_flatten_ticket(order, doc):
+            continue
+        if str(order.get("status") or "").lower() in ("void", "closed", "filled"):
+            continue
+        file_status = str(order.get("status") or doc.get("status") or "proposed").lower()
+        if file_status not in ("proposed", "open", ""):
+            continue
+        order["status"] = "void"
+        order["void_reason"] = reason
+        voided.append(symbol)
+    if not voided:
+        return []
+    if doc.get("orders") and all(str(o.get("status") or "").lower() in ("void", "closed", "filled")
+                                 for o in doc["orders"]):
+        doc["status"] = "void"
+    write_json(orders_path, doc)
+    return voided
+
+
+def _iter_plans(plan_path):
+    paths = []
+    if plan_path and os.path.isfile(plan_path):
+        paths.append(plan_path)
+    folder = plans_dir(plan_path)
+    if os.path.isdir(folder):
+        for name in sorted(os.listdir(folder)):
+            if name.endswith(".json"):
+                paths.append(os.path.join(folder, name))
+    seen = set()
+    for path in paths:
+        if path in seen:
+            continue
+        seen.add(path)
+        try:
+            doc = read_json(path, "plan", required=False)
+        except TicketError:
+            continue
+        if isinstance(doc, dict) and doc.get("symbol"):
+            yield doc
+
+
+def close_gone_positions(plan_path, orders_path, portfolio, snapshot_has_positions):
+    """A broker snapshot that lists positions and does not hold a symbol closes it.
+
+    A plan still marked live is marked closed. A proposed flatten ticket for that
+    symbol is voided so it cannot be sent after the position is gone."""
+    if not snapshot_has_positions:
+        return
+    held = set()
+    if isinstance(portfolio, dict):
+        for p in portfolio.get("positions") or []:
+            sym = str(p.get("ticker") or p.get("symbol") or "").upper()
+            if sym and shares_held(portfolio, sym) > 1e-9:
+                held.add(sym)
+    for doc in _iter_plans(plan_path):
+        sym = str(doc.get("symbol") or "").upper()
+        if doc.get("status") == "live" and sym and sym not in held:
+            set_plan_status(plan_path, sym, "closed")
+            void_flatten_tickets(orders_path, sym, "broker snapshot shows no position")
+    if not orders_path or not os.path.isfile(orders_path):
+        return
+    try:
+        odoc = read_json(orders_path, "orders", required=False)
+    except TicketError:
+        return
+    if not isinstance(odoc, dict):
+        return
+    for order in list(odoc.get("orders") or []):
+        if not is_flatten_ticket(order, odoc):
+            continue
+        sym = str(order.get("symbol") or "").upper()
+        file_status = str(order.get("status") or odoc.get("status") or "proposed").lower()
+        if sym and sym not in held and file_status in ("proposed", "open", ""):
+            void_flatten_tickets(orders_path, sym, "broker snapshot shows no position")
 
 
 def plan_for_symbol(plan_path, symbol):
@@ -1000,10 +1209,15 @@ def cmd_result(a):
             if not getattr(a, "broker", None):
                 raise
         kind = rec.get("kind") or ("entry" if str(rec.get("side", "")).lower() == "buy" else "exit")
+        loss = rec.get("max_loss")
+        if loss is None and str(rec.get("side") or "").lower() == "buy":
+            loss = _entry_loss(plan_path, a.orders, rec["symbol"], a.filled_qty, a.filled_price)
         log_fill(a.state, now, today, rec["symbol"], rec["side"], a.filled_qty, a.filled_price,
-                 kind, realized, rec.get("max_loss"), a.broker_id)
+                 kind, realized, loss, a.broker_id)
+        if loss is not None and str(rec.get("side") or "").lower() == "buy":
+            stamp_entry_max_loss(a.state, today, rec["symbol"], loss)
         pf = read_json(a.portfolio, "portfolio", required=False) or {}
-        _mark_plan_for_fill(plan_path, rec["symbol"], rec.get("side"), pf)
+        _mark_plan_for_fill(plan_path, rec["symbol"], rec.get("side"), pf, a.orders)
         print("Added the fill to %s." % a.portfolio)
     elif a.status == "placed":
         print("When it fills, record it: ticket.py fill --symbol %s --side %s --qty Q --price P"
@@ -1012,7 +1226,7 @@ def cmd_result(a):
             print("When the stop-loss or the take-profit fills later, record that sell the same way.")
     if getattr(a, "broker", None):
         broker = read_json(a.broker, "broker snapshot")
-        sync_from_broker(a.portfolio, a.state, broker, cfg, now, today, plan_path)
+        sync_from_broker(a.portfolio, a.state, broker, cfg, now, today, plan_path, a.orders)
         print("Synced %s and %s from the broker snapshot." % (a.portfolio, a.state))
     return 0
 
@@ -1024,12 +1238,17 @@ def cmd_fill(a):
     if not re.match(r"^\d{4}-\d{2}-\d{2}$", date):
         raise TicketError("--date wants a date like 2026-10-19")
     plan_path = getattr(a, "plan", None) or "trader/plan.json"
+    orders_path = getattr(a, "orders", None)
+    loss = _entry_loss(plan_path, orders_path, a.symbol, a.qty, a.price) if a.side == "buy" else None
     if getattr(a, "broker", None):
         broker = read_json(a.broker, "broker snapshot")
-        sync_from_broker(a.portfolio, a.state, broker, cfg, now, date, plan_path)
+        sync_from_broker(a.portfolio, a.state, broker, cfg, now, date, plan_path, orders_path)
     state = load_state(a.state)
     if already_logged(state, a.symbol, a.side, a.qty, a.price, date, None):
         pf = read_json(a.portfolio, "portfolio", required=False) or {"cash": 0, "positions": []}
+        if loss is not None:
+            stamp_entry_max_loss(a.state, date, a.symbol, loss)
+        _mark_plan_for_fill(plan_path, a.symbol, a.side, pf, orders_path)
     else:
         pre = read_json(a.portfolio, "portfolio", required=False)
         realized = sell_realized_loss(pre, a.symbol, a.qty, a.price) if a.side == "sell" else None
@@ -1040,8 +1259,10 @@ def cmd_fill(a):
                 raise
             pf = read_json(a.portfolio, "portfolio", required=False) or {"cash": 0, "positions": []}
         kind = "entry" if a.side == "buy" else "exit"
-        log_fill(a.state, now, date, a.symbol, a.side, a.qty, a.price, kind, realized, None, None)
-        _mark_plan_for_fill(plan_path, a.symbol, a.side, pf)
+        log_fill(a.state, now, date, a.symbol, a.side, a.qty, a.price, kind, realized, loss, None)
+        if loss is not None:
+            stamp_entry_max_loss(a.state, date, a.symbol, loss)
+        _mark_plan_for_fill(plan_path, a.symbol, a.side, pf, orders_path)
     print("Recorded %s %s %s at %s on %s in %s. Cash now %s." % (a.side, a.qty, a.symbol.upper(),
                                                                 _money(a.price), date, a.portfolio,
                                                                 _money(pf.get("cash", 0))))
@@ -1166,6 +1387,8 @@ def main(argv=None):
     p.add_argument("--config", default="trader/config.json")
     p.add_argument("--state", default="trader/state/broker.json")
     p.add_argument("--plan", default="trader/plan.json")
+    p.add_argument("--orders", default="trader/orders.json",
+                   help="flatten tickets here are voided when the position is gone")
     p.add_argument("--broker", help="saved broker snapshot JSON; syncs portfolio and logs every fill in it")
     p = sub.add_parser("flatten", help="a sell ticket that closes a symbol's position by flat_by")
     p.add_argument("--symbol", required=True)

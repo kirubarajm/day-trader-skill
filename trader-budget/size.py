@@ -26,12 +26,16 @@ counts as false). The share count is the floor of the smallest of:
                    which is what risk uses for a fresh account.
                    With "split_sizing": true the cap for each trade is the
                    lesser of usable cash divided by N and the single-trade
-                   ceiling. N is how many setups passed the morning filter,
-                   and it is not more than the trades still left today.
+                   ceiling. N is how many setups survived the live-price
+                   check, and it is not more than the trades still left today.
+                   Order of operations: the morning filter, then the fresh-price
+                   reward:risk check and any live-price recheck, then split_slots.
+                   A setup that fails the fresh price does not take a slot.
                    Usable cash is the cash limit below. The ceiling is
                    max_single_position_pct of the same account total (a
-                   missing key uses max_position_pct). trader-risk applies
-                   that same ceiling, so a trade sized at it still passes.
+                   missing key uses max_position_pct). One survivor can use
+                   that whole ceiling. trader-risk applies the same ceiling,
+                   so a trade sized at it still passes.
     max order      max_order_usd / entry
     cash           (budget minus the cash buffer) / entry
                    (and no more than the cash in trader/portfolio.json, if you have one)
@@ -45,11 +49,27 @@ takes whole shares only. The stop and target stay in the plan.
 The entry it sizes at: a limit order's limit price; for a market order the
 plan's entry, or the price in trader/prices.json if that is fresh (under 15
 minutes old) and higher, because a price that ran up since the plan means a
-bigger loss at the same stop. A fractional limit is a refusal: both brokers
-take a fraction on a market order, not on a limit. Zero shares (the stop is
-too far away for your max loss, or one whole share does not fit) is a plain
-refusal: no order is written. So is a reward:risk under min_reward_risk (the
-price ran toward the target since the plan).
+bigger loss at the same stop. The plan's stop stays where trader-exit put it.
+A fresh price at or below that stop is a hard block: no order. A fractional
+limit is a refusal: both brokers take a fraction on a market order, not on a
+limit. Zero shares (the stop is too far away for your max loss, or one whole
+share does not fit) is a plain refusal: no order is written. So is a
+reward:risk under min_reward_risk (the price ran toward the target since the
+plan).
+
+Live-price recheck. Three keys, each 0 to turn that one check off:
+chase_recheck_pct (0.5), stale_signal_minutes (15), max_chase_pct (2.0).
+When the live price is more than chase_recheck_pct above the planned entry,
+or the signal is older than stale_signal_minutes, the trade is rechecked
+before it is ordered and before it counts as a split pass. The recheck keeps
+the structural stop, sizes from the live price inside the same dollar caps,
+requires reward:risk from that price to the original target, replays the
+time machine from the live price (trader-timemachine) and requires the
+target-first rate to beat 1/(1+R), and, when the signal is stale, requires
+the live price to still be above the breakout (the opening-range high, or
+the plan's level). A live price more than max_chase_pct past the entry is
+skipped with no recheck. The result and the reason are printed and stored
+on the order. Pass --chart with the 5-minute bars so the replay can run.
 
 Weights mode (kept from v1, no longer the headline): split a budget across a
 list of stocks by weight.
@@ -78,6 +98,7 @@ import datetime
 import json
 import math
 import os
+import re
 import sys
 
 # v2 defaults: the contract's config.example.json. Missing keys fall back to these.
@@ -94,6 +115,9 @@ DEFAULTS = {
     "max_trades_per_day": 3,
     "max_orders_per_day": 10,
     "min_reward_risk": 1.0,
+    "chase_recheck_pct": 0.5,
+    "stale_signal_minutes": 15,
+    "max_chase_pct": 2.0,
     "require_stop": True,
     "no_entries_before": "09:45",
     "no_entries_after": "15:30",
@@ -394,10 +418,12 @@ def _flag(v):
 
 
 def split_slots(cfg, passes=None, entries_today=0):
-    """How many morning passes share the cash, or None when split sizing is off.
+    """How many surviving setups share the cash, or None when split sizing is off.
 
-    N is the setups that passed the filter, capped at the trades still left
-    today (max_trades_per_day minus entries already placed). A max of 0 or a
+    N is the setups that survived the fresh-price reward:risk check and any
+    live-price recheck, capped at the trades still left today
+    (max_trades_per_day minus entries already placed). Pass the count from
+    after that check, not the morning filter's raw count. A max of 0 or a
     missing max means no daily cap, the same as trader-risk. A missing or
     non-positive pass count is 1: the plan being sized is the one pass.
     When the day is already full, N stays 1 so the math still runs; trader-risk
@@ -458,8 +484,388 @@ def entries_placed(state, today):
     return n
 
 
+def _opt_num(cfg, key, default):
+    """A threshold from the config. 0 is a real value (it disables that check)."""
+    if not isinstance(cfg, dict) or key not in cfg or cfg.get(key) is None:
+        return float(default)
+    v = _f(cfg.get(key))
+    return float(default) if v is None else float(v)
+
+
+def parse_clock_minutes(text):
+    """'10:15 AM', '10:15am' or '15:55' -> minutes after midnight, or None."""
+    m = re.match(r"^\s*(\d{1,2}):(\d{2})\s*(?:([AaPp])\.?\s*[Mm]\.?)?\s*$", str(text or ""))
+    if not m:
+        return None
+    h, mi, ap = int(m.group(1)), int(m.group(2)), (m.group(3) or "").lower()
+    if mi > 59 or h > 23 or (ap and not 1 <= h <= 12):
+        return None
+    if ap == "p" and h != 12:
+        h += 12
+    elif ap == "a" and h == 12:
+        h = 0
+    elif not ap and 1 <= h <= 8:
+        h += 12
+    return h * 60 + mi
+
+
+def signal_age_minutes(plan, now_utc):
+    """Minutes from the plan's entry time to now, or None when either is missing."""
+    if now_utc is None or not isinstance(plan, dict):
+        return None
+    mins = parse_clock_minutes(plan.get("entry_time"))
+    if mins is None:
+        return None
+    try:
+        day = datetime.date.fromisoformat(str(plan.get("date"))) if plan.get("date") else to_eastern(now_utc).date()
+    except ValueError:
+        return None
+    local = datetime.datetime(day.year, day.month, day.day, mins // 60, mins % 60)
+    return (now_utc - eastern_to_utc(local)).total_seconds() / 60.0
+
+
+def breakout_level(plan):
+    """Opening-range high for a long, low for a short, else the plan's level."""
+    if not isinstance(plan, dict):
+        return None
+    long = str(plan.get("side") or "buy").lower() != "sell"
+    orr = plan.get("opening_range") or {}
+    if isinstance(orr, dict):
+        v = _f(orr.get("high" if long else "low"))
+        if v:
+            return v
+    return _f(plan.get("level"))
+
+
+def chase_percent(entry, live, long=True):
+    """How far the live price has run past the planned entry, in percent. 0 if it has not."""
+    entry, live = float(entry), float(live)
+    if entry <= 0:
+        return 0.0
+    if long:
+        if live <= entry:
+            return 0.0
+        return (live - entry) / entry * 100.0
+    if live >= entry:
+        return 0.0
+    return (entry - live) / entry * 100.0
+
+
+def _load_timemachine():
+    mod = getattr(_load_timemachine, "mod", None)
+    if mod is not None:
+        return mod
+    import importlib.util
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "trader-timemachine", "timemachine.py")
+    spec = importlib.util.spec_from_file_location("trader_timemachine_live", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _load_timemachine.mod = mod
+    return mod
+
+
+def _rr_refusal(reward_c, risk_c, target, ref, stop, min_rr):
+    return ("reward:risk %.2f (target %s, entry %s, stop %s) is under your minimum %s, so trader-risk "
+            "would block it. No order. Skip it, or make a new plan with trader-exit."
+            % (reward_c / float(risk_c), _price(target), _price(ref), _price(stop), _num(min_rr)))
+
+
+def live_gate(plan, price, cfg, now=None, replay=None, enforce_replay=False):
+    """Whether one setup survives the fresh price, before it takes a split slot.
+
+    It qualifies only when the live price is not through the plan stop, the
+    chase is within max_chase_pct, reward:risk from the price we would size at
+    is at least min_reward_risk, and a required recheck passes. A recheck is
+    required when the live price is more than chase_recheck_pct past the
+    planned entry, or the signal is older than stale_signal_minutes. 0 disables
+    each of those. replay(plan, live_price) returns a time-machine mc dict.
+    enforce_replay: a required recheck with no replay does not qualify.
+    """
+    c = dict(DEFAULTS)
+    c.update(cfg or {})
+    sym = str((plan or {}).get("symbol") or "").upper()
+    long = str((plan or {}).get("side") or "buy").lower() != "sell"
+    entry, stop, target = _f((plan or {}).get("entry")), _f((plan or {}).get("stop")), _f((plan or {}).get("target"))
+    out = {
+        "symbol": sym, "qualifies": False, "below_stop": False, "max_chase": False,
+        "recheck_required": False, "recheck": None, "refusal": None,
+        "reward_risk": None, "chase_pct": None, "reason": "",
+    }
+    if not entry or not stop or not target:
+        out["reason"] = "the plan needs an entry, a stop and a target"
+        out["refusal"] = out["reason"]
+        return out
+    entry_c, stop_c, target_c = round_cent(entry), round_cent(stop), round_cent(target)
+    live = round_cent(price) if price is not None and _f(price) and _f(price) > 0 else None
+    if live is not None and ((long and live <= stop_c) or (not long and live >= stop_c)):
+        out["below_stop"] = True
+        word = "at or below" if long else "at or above"
+        out["reason"] = ("the live price %s is %s the plan stop %s, so the trade is already through the stop"
+                         % (_price(live), word, _price(stop_c)))
+        out["refusal"] = out["reason"] + ". No order."
+        return out
+    ref = live if live is not None and ((long and live > entry_c) or (not long and live < entry_c)) else entry_c
+    chase = chase_percent(entry_c, live, long) if live is not None else 0.0
+    out["chase_pct"] = round(chase, 4)
+    max_chase = _opt_num(c, "max_chase_pct", 2.0)
+    if max_chase > 0 and chase > max_chase + EPS:
+        out["max_chase"] = True
+        out["reason"] = ("the live price %s is %.2f%% past the planned entry %s, over max_chase_pct %s, "
+                         "so it is skipped with no recheck" % (_price(live), chase, _price(entry_c), _num(max_chase)))
+        out["refusal"] = out["reason"] + ". No order."
+        out["recheck"] = {"ran": False, "passed": False, "skipped": True, "reason": out["reason"],
+                          "chase_pct": out["chase_pct"], "live_price": live, "planned_entry": entry_c,
+                          "stop": stop_c}
+        return out
+    if long:
+        risk_c = int(round((ref - stop_c) * 100))
+        reward_c = int(round((target_c - ref) * 100))
+    else:
+        risk_c = int(round((stop_c - ref) * 100))
+        reward_c = int(round((ref - target_c) * 100))
+    rr = round(reward_c / float(risk_c), 2) if risk_c > 0 else None
+    out["reward_risk"] = rr
+    min_rr = _f(c.get("min_reward_risk")) or 0.0
+    rr_ok, rr_text = True, ""
+    if risk_c <= 0 or reward_c <= 0:
+        rr_ok = False
+        rr_text = ("reward:risk cannot be measured (target %s, entry %s, stop %s)"
+                   % (_price(target_c), _price(ref), _price(stop_c)))
+    elif min_rr and reward_c < min_rr * risk_c - EPS:
+        rr_ok = False
+        rr_text = _rr_refusal(reward_c, risk_c, target_c, ref, stop_c, min_rr)
+    chase_thr = _opt_num(c, "chase_recheck_pct", 0.5)
+    stale_thr = _opt_num(c, "stale_signal_minutes", 15)
+    age = signal_age_minutes(plan, now)
+    chased = chase_thr > 0 and chase > chase_thr + EPS
+    stale = stale_thr > 0 and age is not None and age > stale_thr + EPS
+    out["recheck_required"] = chased or stale
+    if not out["recheck_required"]:
+        if not rr_ok:
+            out["reason"] = rr_text
+            out["refusal"] = rr_text if rr_text.endswith(".") else rr_text + ". No order."
+            return out
+        out["qualifies"] = True
+        out["reason"] = "fresh-price reward:risk %s meets the minimum" % (("%.2f" % rr) if rr is not None else "n/a")
+        return out
+    bits = []
+    if chased:
+        bits.append("the live price is %.2f%% past the planned entry (chase_recheck_pct %s)"
+                    % (chase, _num(chase_thr)))
+    if stale:
+        bits.append("the signal is %.0f minutes old (stale_signal_minutes %s)" % (age, _num(stale_thr)))
+    rec = {
+        "ran": True, "passed": False, "skipped": False, "reason": "", "trigger": "; ".join(bits),
+        "chase_pct": out["chase_pct"], "signal_age_minutes": None if age is None else round(age, 1),
+        "live_price": live, "planned_entry": entry_c, "stop": stop_c, "target": target_c,
+        "sized_entry": ref, "reward_risk": rr, "min_reward_risk": min_rr, "structural_stop": True,
+    }
+    if not rr_ok:
+        rec["reason"] = rr_text
+        out["reason"] = rr_text
+        out["refusal"] = rr_text
+        out["recheck"] = rec
+        return out
+    if stale:
+        if live is None:
+            rec["reason"] = ("the signal is %.0f minutes old and there is no fresh price to recheck" % age)
+            out["reason"] = rec["reason"]
+            out["refusal"] = rec["reason"] + ". No order."
+            out["recheck"] = rec
+            return out
+        level = breakout_level(plan)
+        rec["breakout_level"] = None if level is None else round_cent(level)
+        if level is None:
+            rec["reason"] = "a stale signal needs the opening-range high (or the plan level) and this plan has neither"
+            out["reason"] = rec["reason"]
+            out["refusal"] = rec["reason"] + ". No order."
+            out["recheck"] = rec
+            return out
+        level_c = round_cent(level)
+        beyond = live > level_c if long else live < level_c
+        rec["above_breakout"] = beyond
+        if not beyond:
+            word = "above" if long else "below"
+            rec["reason"] = ("the signal is stale and the live price %s is not %s the breakout level %s"
+                             % (_price(live), word, _price(level_c)))
+            out["reason"] = rec["reason"]
+            out["refusal"] = rec["reason"] + ". No order."
+            out["recheck"] = rec
+            return out
+    if enforce_replay or replay is not None:
+        err, mc = None, None
+        if live is None:
+            err = "the recheck needs a fresh price to replay from"
+        elif replay is None:
+            err = "no 5-minute bars to replay from the live price (pass --chart)"
+        else:
+            try:
+                mc = replay(plan, live)
+            except Exception as e:
+                err = "the time-machine replay failed: %s" % e
+        if err or not isinstance(mc, dict):
+            rec["reason"] = err or "the time-machine replay returned nothing"
+            out["reason"] = rec["reason"]
+            out["refusal"] = rec["reason"] + ". No order."
+            out["recheck"] = rec
+            return out
+        try:
+            ok, share, even = _load_timemachine().beats_breakeven(mc)
+        except Exception as e:
+            rec["reason"] = "could not read the replay: %s" % e
+            out["reason"] = rec["reason"]
+            out["refusal"] = rec["reason"] + ". No order."
+            out["recheck"] = rec
+            return out
+        rec["target_first"] = None if share is None else round(share, 4)
+        rec["breakeven"] = None if even is None else round(even, 4)
+        rec["p_target"] = mc.get("p_target")
+        rec["p_stop"] = mc.get("p_stop")
+        if not ok:
+            if share is None:
+                rec["reason"] = "no replay hit the target or the stop, so the target-first rate cannot beat 1/(1+R)"
+            else:
+                rec["reason"] = ("target-first rate %.1f%% is not above the breakeven %.1f%% (1/(1+%.2f))"
+                                 % (100.0 * share, 100.0 * even, rr or 0))
+            out["reason"] = rec["reason"]
+            out["refusal"] = rec["reason"] + ". No order."
+            out["recheck"] = rec
+            return out
+        rec["passed"] = True
+        rec["reason"] = ("resized from the live price %s with the plan stop %s kept; reward:risk %.2f; "
+                         "target-first %.1f%% is above the breakeven %.1f%%"
+                         % (_price(ref), _price(stop_c), rr, 100.0 * share, 100.0 * even))
+        out["recheck"] = rec
+        out["qualifies"] = True
+        out["reason"] = rec["reason"]
+        return out
+    rec["passed"] = True
+    rec["replay"] = "not run"
+    rec["reason"] = ("resized from the live price %s with the plan stop %s kept; reward:risk %.2f; "
+                     "the time-machine replay was not run" % (_price(ref), _price(stop_c), rr))
+    out["recheck"] = rec
+    out["qualifies"] = True
+    out["reason"] = rec["reason"]
+    return out
+
+
+ORDER_OF_OPERATIONS = ("morning filter, then fresh-price reward:risk and the live-price recheck, "
+                       "then split_slots")
+
+
+def _fresh_live(price_doc, sym, now):
+    """The fresh price for sym, or None. A plain {SYM: price} map counts as fresh."""
+    if not isinstance(price_doc, dict):
+        return None
+    if "prices" in price_doc or "detail" in price_doc or "as_of" in price_doc:
+        p, _, fresh = fresh_price(price_doc, sym, now)
+        return p if fresh else None
+    return _f(price_doc.get(sym))
+
+
+def screen_plans(plans, price_doc, cfg, now=None, replay=None, enforce_replay=False):
+    """Count split passes AFTER the live-price check.
+
+    Only a setup that survives fresh-price reward:risk and a required recheck
+    is a pass. The morning filter's raw count is morning_passes; live_passes
+    is what split_slots should be given."""
+    reports = []
+    for plan in plans or []:
+        if not isinstance(plan, dict):
+            continue
+        sym = str(plan.get("symbol") or "").upper()
+        gate = live_gate(plan, _fresh_live(price_doc, sym, now), cfg, now, replay, enforce_replay)
+        reports.append(gate)
+    survivors = [g["symbol"] for g in reports if g.get("qualifies")]
+    dropped = [{"symbol": g["symbol"], "reason": g.get("reason") or ""} for g in reports if not g.get("qualifies")]
+    return {
+        "morning_passes": len(reports), "live_passes": len(survivors), "symbols": survivors,
+        "dropped": dropped, "reports": reports, "order_of_operations": ORDER_OF_OPERATIONS,
+    }
+
+
+def load_morning_plans(directory, today=None):
+    """Proposed plans in a directory. Stale, closed, and other days are left out."""
+    found = []
+    if not directory or not os.path.isdir(directory):
+        return found
+    for name in sorted(os.listdir(directory)):
+        if not name.endswith(".json"):
+            continue
+        try:
+            doc = read_json(os.path.join(directory, name), "plan")
+        except SizeError:
+            continue
+        if not isinstance(doc, dict) or not doc.get("symbol") or not doc.get("entry"):
+            continue
+        if doc.get("status") in ("stale", "closed"):
+            continue
+        if today and doc.get("date") and str(doc["date"]) != str(today):
+            continue
+        found.append(doc)
+    return found
+
+
+def merge_plans(others, current):
+    """The plan being sized, plus the other morning plans, one row per symbol."""
+    sym = str((current or {}).get("symbol") or "").upper()
+    out = []
+    seen = set()
+    for p in others or []:
+        s = str(p.get("symbol") or "").upper()
+        if not s or s == sym or s in seen:
+            continue
+        seen.add(s)
+        out.append(p)
+    if isinstance(current, dict) and sym:
+        out.append(current)
+    return out
+
+
+def passes_state_path(state_path):
+    folder = os.path.dirname(state_path or "") or "."
+    return os.path.join(folder, "passes.json")
+
+
+def write_passes_state(path, screened, today):
+    """The post-check pass count. No balances and no account numbers."""
+    doc = {
+        "created_by": "trader-budget", "date": today,
+        "order_of_operations": screened.get("order_of_operations") or ORDER_OF_OPERATIONS,
+        "morning_passes": screened.get("morning_passes"), "live_passes": screened.get("live_passes"),
+        "symbols": screened.get("symbols") or [], "dropped": screened.get("dropped") or [],
+    }
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh, indent=2)
+        fh.write("\n")
+    os.replace(tmp, path)
+    return doc
+
+
+def read_passes_state(path, today):
+    """live_passes from today's passes.json, or None."""
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        doc = read_json(path, "passes")
+    except SizeError:
+        return None
+    if not isinstance(doc, dict) or str(doc.get("date") or "") != str(today):
+        return None
+    n = _f(doc.get("live_passes"))
+    if n is None:
+        return None
+    return int(math.floor(n + EPS))
+
+
 def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=None,
-               account_value=None, held_value=None, passes=None, entries_today=0):
+               account_value=None, held_value=None, passes=None, entries_today=0,
+               now=None, replay=None, enforce_replay=False):
     """Pure function: one plan + your rules -> the sizing (a dict). qty may be 0.
 
     limit          the limit price for a limit order (None = market)
@@ -470,9 +876,13 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
                    is max_position_pct of min(budget, this). None: cap against the budget.
     held_value     market value already held in this symbol, subtracted from the position cap
                    so a new order at the cap still fits (risk checks held plus the new order)
-    passes         setups that passed the morning filter. Used only when split_sizing is on.
-                   None counts as one pass (this plan).
-    entries_today  entries already placed today. Split sizing caps passes at the trades left."""
+    passes         setups that survived the live-price check. Used only when split_sizing is on.
+                   None counts as one pass (this plan). Do not pass the morning filter's
+                   raw count: a setup that fails the fresh price must not take a slot.
+    entries_today  entries already placed today. Split sizing caps passes at the trades left.
+    now            naive UTC, so a stale signal can be rechecked. None skips the age check.
+    replay         replay(plan, live_price) -> a time-machine mc dict, for a required recheck.
+    enforce_replay a required recheck with no replay is a refusal. The command line sets this."""
     c = dict(DEFAULTS)
     c.update(cfg or {})
     if not isinstance(plan, dict):
@@ -521,11 +931,19 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
         ref, ref_from = round_cent(price), "price"
     else:
         ref, ref_from = round_cent(entry_plan), "plan"
+    # The live-price gate uses the fresh price. A limit order is sized at its limit,
+    # and is still blocked when that fresh price is already through the stop.
+    gate = live_gate(plan, None if limit is not None else price, c, now, replay, enforce_replay)
+    if limit is not None and price is not None:
+        stop_gate = live_gate(plan, price, c, now, replay=None, enforce_replay=False)
+        if stop_gate.get("below_stop"):
+            gate = stop_gate
+    below = bool(gate.get("below_stop"))
     stop, target = round_cent(stop), round_cent(target)
-    if stop >= ref:
+    if not below and stop >= ref:
         raise SizeError("the stop %s is not below the entry %s; a long trade needs its stop underneath"
                         % (_price(stop), _price(ref)))
-    if target <= ref:
+    if not below and target <= ref:
         raise SizeError("the target %s is not above the entry %s: the move has already happened. "
                         "Skip it or make a new plan with trader-exit" % (_price(target), _price(ref)))
     risk_c = int(round((ref - stop) * 100))
@@ -606,7 +1024,9 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
     cost = round(qty * ref, 2)
     loss = round(qty * risk_c / 100.0, 2)
     refusal = None
-    if qty == 0:
+    if below or gate.get("max_chase"):
+        refusal = gate.get("refusal")
+    elif qty == 0:
         if bound[0] == "max loss":
             refusal = ("one share risks %s (entry %s minus stop %s), more than your %s max loss per trade. "
                        "No order. Skip this trade, or plan a closer stop with trader-exit."
@@ -614,6 +1034,8 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
         else:
             refusal = ("one share of %s costs %s, more than your %s limit (%s). No order."
                        % (sym, money(ref), bound[0], limits[[l["name"] for l in limits].index(bound[0])]["how"]))
+    elif gate.get("recheck_required") and gate.get("refusal"):
+        refusal = gate["refusal"]
     elif _f(c.get("min_reward_risk")) and reward_c < _f(c["min_reward_risk"]) * risk_c - EPS:
         refusal = ("reward:risk %.2f (target %s, entry %s, stop %s) is under your minimum %s, so trader-risk "
                    "would block it. No order. Skip it, or make a new plan with trader-exit."
@@ -634,7 +1056,7 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
         "symbol": sym, "side": "buy", "setup": plan.get("setup", ""), "date": plan.get("date"),
         "entry_time": plan.get("entry_time", ""), "entry_plan": round_cent(entry_plan),
         "entry": ref, "entry_from": ref_from, "stop": stop, "target": target,
-        "risk_per_share": risk, "reward_risk": round(reward_c / float(risk_c), 2),
+        "risk_per_share": risk, "reward_risk": round(reward_c / float(risk_c), 2) if risk_c else None,
         "stop_label": plan.get("stop_label", ""), "target_label": plan.get("target_label", ""),
         "budget": budget, "cap_basis": round(float(cap_basis), 2),
         "account_value": None if account_value is None else round(float(account_value), 2),
@@ -644,6 +1066,8 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
         "max_loss_per_trade_usd": max_loss, "limits": limits, "qty": qty, "bound_by": bound[0],
         "cost": cost, "max_loss": loss, "flat_by": plan.get("flat_by") or c.get("flat_by"),
         "order_type": "limit" if limit is not None else "market", "refusal": refusal,
+        "recheck": gate.get("recheck"),
+        "qualifies": bool(gate.get("qualifies")) and not refusal,
     }
 
 
@@ -674,12 +1098,12 @@ def bracket_order(s):
     else:
         why = ("%s on %s: %s shares, bound by your %s (%s x %s = %s at the stop)"
                % (setup, s["symbol"], o["qty"], bound, o["qty"], _price(s["risk_per_share"]), money(s["max_loss"])))
-    o.update({
-        "why": why,
-        "plan": {"entry": s["entry"], "stop": s["stop"], "target": s["target"],
-                 "risk_per_share": s["risk_per_share"], "max_loss": s["max_loss"], "setup": s["setup"],
-                 "entry_time": s["entry_time"], "flat_by": s["flat_by"]},
-    })
+    note = {"entry": s["entry"], "stop": s["stop"], "target": s["target"],
+            "risk_per_share": s["risk_per_share"], "max_loss": s["max_loss"], "setup": s["setup"],
+            "entry_time": s["entry_time"], "flat_by": s["flat_by"]}
+    if s.get("recheck"):
+        note["recheck"] = s["recheck"]
+    o.update({"why": why, "plan": note})
     return o
 
 
@@ -698,6 +1122,14 @@ def plan_report(s, order, notes=()):
     lines.append("Sized at %s (%s). Risk %s a share (entry %s minus stop %s). Reward:risk %.2f."
                  % (_price(s["entry"]), src, _price(s["risk_per_share"]), _price(s["entry"]), _price(s["stop"]),
                     s["reward_risk"]))
+    rec = s.get("recheck")
+    if rec:
+        if rec.get("skipped"):
+            lines.append("Skipped without a recheck: " + (rec.get("reason") or ""))
+        elif rec.get("passed"):
+            lines.append("Live-price recheck passed: " + (rec.get("reason") or ""))
+        else:
+            lines.append("Live-price recheck failed: " + (rec.get("reason") or ""))
     if s.get("split_n"):
         n = s["split_n"]
         lines.append("Split sizing: this trade is 1 of %d. Each gets usable cash divided by %d, "
@@ -1039,6 +1471,58 @@ def write_orders(path, orders, cfg, source="", now_utc=None):
 
 # ---------------------------------------------------------------- main
 
+def _read_chart(path):
+    if str(path).endswith(".gz"):
+        import gzip
+        with gzip.open(path, "rt", encoding="utf-8") as fh:
+            return fh.read()
+    with open(path, encoding="utf-8") as fh:
+        return fh.read()
+
+
+def replay_for(chart, now, replays=10000):
+    """replay(plan, live_price) -> mc, from one chart file or a directory of SYMBOL.json."""
+    if not chart:
+        return None
+    charts = {}
+    if os.path.isdir(chart):
+        for name in os.listdir(chart):
+            if name.endswith(".json") or name.endswith(".json.gz"):
+                sym = name.split(".")[0].upper()
+                charts[sym] = _read_chart(os.path.join(chart, name))
+    else:
+        charts["*"] = _read_chart(chart)
+
+    def replay(plan, live_price):
+        sym = str((plan or {}).get("symbol") or "").upper()
+        text = charts.get(sym) or charts.get("*")
+        if not text:
+            return None
+        tm = _load_timemachine()
+        doc = tm.replay_from_price(text, plan, live_price, now, replays=replays or 10000)
+        return doc.get("mc")
+
+    return replay
+
+
+def _stamp_plan_recheck(path, recheck):
+    """Record the recheck on the plan file. Missing file, or no recheck: left alone."""
+    if not recheck or not path or not os.path.isfile(path):
+        return
+    try:
+        doc = read_json(path, "plan")
+    except SizeError:
+        return
+    if not isinstance(doc, dict):
+        return
+    doc["recheck"] = recheck
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh, indent=2)
+        fh.write("\n")
+    os.replace(tmp, path)
+
+
 def run_plan(a, cfg):
     now = parse_now(a.now)
     today = to_eastern(now).date().isoformat()
@@ -1055,8 +1539,8 @@ def run_plan(a, cfg):
     notes, price = [], None
     ppath = a.prices or ("trader/prices.json" if os.path.exists("trader/prices.json") else None)
     price_map = load_prices(ppath) if ppath and os.path.exists(ppath) else {}
-    if ppath and limit is None and sym:
-        pdoc = read_json(ppath, "prices")
+    pdoc = read_json(ppath, "prices") if ppath and os.path.exists(ppath) else None
+    if pdoc and limit is None and sym:
         p, t, fresh = fresh_price(pdoc, sym, now)
         if p is not None and fresh:
             price = p
@@ -1068,6 +1552,11 @@ def run_plan(a, cfg):
             notes.append("%s in %s is %s: not used (older than %d minutes). Sized at the plan's entry."
                          % (sym, ppath, ("from " + to_eastern(t).strftime("%Y-%m-%d %H:%M") + " New York")
                             if t else "undated", FRESH_MINUTES))
+    elif pdoc and sym:
+        p, _, fresh = fresh_price(pdoc, sym, now)
+        if p is not None and fresh:
+            price = p
+    replay = replay_for(getattr(a, "chart", None), now, getattr(a, "replays", None) or 10000)
     cash = None
     equity, held = None, 0.0
     if a.portfolio and os.path.exists(a.portfolio):
@@ -1079,7 +1568,27 @@ def run_plan(a, cfg):
     entries = 0
     if _flag(cfg.get("split_sizing")) and a.state and os.path.exists(a.state):
         entries = entries_placed(read_json(a.state, "broker state"), today)
-    s = size_trade(plan, cfg, a.budget, limit, price, cash, today, equity, held, a.passes, entries)
+    passes = a.passes
+    if _flag(cfg.get("split_sizing")) and getattr(a, "plans", None):
+        morning = merge_plans(load_morning_plans(a.plans, today), plan)
+        screened = screen_plans(morning, pdoc or {}, cfg, now, replay, enforce_replay=True)
+        passes = screened["live_passes"]
+        notes.append("Order of operations: %s. %d of %d morning setups survived the live-price check."
+                     % (ORDER_OF_OPERATIONS, screened["live_passes"], screened["morning_passes"]))
+        if a.passes is not None and int(a.passes) != screened["live_passes"]:
+            notes.append("The --passes %d count was taken before the live-price check. Split sizing uses %d."
+                         % (a.passes, screened["live_passes"]))
+        for row in screened["dropped"]:
+            notes.append("Not a pass: %s. %s" % (row["symbol"], row["reason"]))
+        if a.state:
+            write_passes_state(passes_state_path(a.state), screened, today)
+    elif _flag(cfg.get("split_sizing")) and passes is None and a.state:
+        saved = read_passes_state(passes_state_path(a.state), today)
+        if saved:
+            passes = saved
+            notes.append("Split sizing uses %d, the live-price survivors recorded for today." % saved)
+    s = size_trade(plan, cfg, a.budget, limit, price, cash, today, equity, held, passes, entries,
+                   now, replay, True)
     if s.get("account_value") is not None and s["cap_basis"] < s["budget"] - 0.005:
         notes.append("Position cap uses the live account %s, under the %s budget, so a trade at the cap "
                      "stays inside trader-risk." % (money(s["cap_basis"]), money(s["budget"])))
@@ -1090,6 +1599,8 @@ def run_plan(a, cfg):
     if order and a.write:
         src = "trader/plan.json (%s %s %s)" % (s["symbol"], s["setup"] or "plan", s["date"] or today)
         write_orders(a.write, [order], cfg, src, now)
+    if a.write and s.get("recheck"):
+        _stamp_plan_recheck(a.plan, s["recheck"])
     if a.json:
         print(json.dumps({"sizing": s, "orders": [order] if order else [], "notes": notes}, indent=2))
     else:
@@ -1136,9 +1647,14 @@ def main(argv=None):
     ap.add_argument("--portfolio", default="trader/portfolio.json",
                     help="your account; its cash caps the size if it exists")
     ap.add_argument("--passes", type=int,
-                    help="setups that passed the morning filter (only with split_sizing)")
+                    help="setups that survived the live-price check (only with split_sizing). "
+                         "With --plans, that screen wins and this number is only the pre-check count")
+    ap.add_argument("--plans", help="directory of this morning's plans; passes are counted after the live-price check")
+    ap.add_argument("--chart", help="5-minute bars for a live-price recheck (a chart JSON, or a directory of SYMBOL.json)")
+    ap.add_argument("--replays", type=int, default=10000, help="replays in a live-price recheck (default 10000)")
     ap.add_argument("--state", default="trader/state/broker.json",
-                    help="broker log; entries already placed today shrink the split")
+                    help="broker log; entries already placed today shrink the split. "
+                         "passes.json is written beside it when --plans is used")
     ap.add_argument("--now", help="pretend it is this New York time, e.g. \"2026-10-19 10:15\"")
     ap.add_argument("--write", nargs="?", const="trader/orders.json", metavar="PATH",
                     help="write the proposed order (default trader/orders.json)")

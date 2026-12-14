@@ -65,11 +65,26 @@ If `trader/config.json` does not exist, copy `config.example.json` into
   the cap then passes the risk cap.
 - **split_sizing** (false, and a missing key stays off) and **max_single_position_pct** (a missing
   key uses `max_position_pct`; the example sets it equal to that percent). With split sizing on,
-  N is the setups that passed the morning filter, capped at the trades still left today. Each
-  trade is the lesser of usable cash divided by N and the single-trade ceiling. Usable cash is
-  the cash after the buffer. Pass the count with `--passes N`. One pass with a 75% ceiling can
-  use up to 75% even when `max_position_pct` is 30. `max_order_usd` and the loss limits still apply.
-  trader-risk uses that same ceiling while the mode is on.
+  the order of operations is the morning filter, then the fresh-price reward:risk check and any
+  live-price recheck, then the split. N is the setups that survived that check, capped at the
+  trades still left today. A setup that fails the fresh price does not take a slot, so one
+  survivor is sized up to the single-trade ceiling. Each trade is the lesser of usable cash
+  divided by N and that ceiling. Usable cash is the cash after the buffer. Point `--plans` at
+  the directory of this morning's plans and the screen writes `trader/state/passes.json`.
+  `--passes N` is the pre-check count, and the screen wins when both are given. One pass with
+  a 75% ceiling can use up to 75% even when `max_position_pct` is 30. `max_order_usd` and the
+  loss limits still apply. trader-risk uses that same ceiling while the mode is on.
+- **chase_recheck_pct** (0.5), **stale_signal_minutes** (15) and **max_chase_pct** (2.0). A
+  missing key uses that default. 0 turns that one check off. When the live price is more than
+  `chase_recheck_pct` above the planned entry, or the signal is older than
+  `stale_signal_minutes`, the trade is rechecked before it is ordered and before it counts as
+  a pass. The opening-range stop stays. The size is redone from the live price inside the same
+  dollar caps. Reward:risk from that price to the original target has to meet `min_reward_risk`.
+  The time machine is replayed from the live price (`--chart` is the 5-minute bars) and the
+  target-first rate has to beat 1/(1+R). A stale signal also has to still be above the breakout,
+  the opening-range high or the plan's level. A live price more than `max_chase_pct` past the
+  entry is skipped with no recheck. A fresh price at or below the plan stop is a hard block.
+  The result and the reason are printed and stored on the plan and on the order.
 - The day limits trader-risk enforces: **max_daily_loss_usd** (150), **max_trades_per_day** (3),
   **min_reward_risk** (1.0), **require_stop** (true), **no_entries_before** / **no_entries_after**
   ("09:45" / "15:30") and **flat_by** ("15:55"), all New York time.
@@ -96,7 +111,9 @@ of four limits, in dollars:
 The entry it sizes at: the limit price with `--limit`. For a market order, the
 plan's entry, or the price in `trader/prices.json` if it is fresh (under 15
 minutes old) and higher. A price that ran up since the plan means a bigger
-loss at the same stop, so fewer shares. A lower price never shrinks the risk.
+loss at the same stop, so fewer shares. The plan's stop stays where trader-exit
+put it. A fresh price at or below that stop is refused. A lower price that is
+still above the stop never shrinks the risk.
 
 With `"fractional": true` the share count is cut off at 6 decimal places, so
 the dollars still fit every limit. One whole share can cost more than the
@@ -108,11 +125,13 @@ or `"0.815217"`. A fractional limit is refused. Both brokers take a fraction
 on a market order.
 
 It refuses, and writes no order, when: the size is zero shares, the order is
-under the minimum, reward:risk is under `min_reward_risk`, the stop is not
-below the entry, the target is not above it (the move already happened), the
-plan is for another day, the ticker is blocked, the plan is a short, or the
-qty is a fraction and the order is a limit. Say the reason to the user in
-one line.
+under the minimum, reward:risk is under `min_reward_risk`, the fresh price is
+at or below the stop, the chase is over `max_chase_pct`, a required live-price
+recheck fails, the stop is not below the entry, the target is not above it
+(the move already happened), the plan is for another day, the ticker is
+blocked, the plan is a short, or the qty is a fraction and the order is a
+limit. Say the reason to the user in one line, including the recheck result
+when there was one.
 
 ## Step 3: show the user
 

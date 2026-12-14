@@ -4,7 +4,8 @@ description: >-
   Risk Manager. Checks every trade against your limits and stops anything
   over them, before it can reach the broker. For a day trade: a stop is
   required, the loss at the stop must fit your max loss per trade (measured
-  from the higher of the plan's entry and a fresh price), reward:risk must
+  from the higher of the plan's entry and a fresh price; a fresh price at or
+  below the plan stop is a hard block even so), reward:risk must
   meet your minimum, the day's total risk must fit your daily loss limit, no
   more than your trades per day, and no new entries outside your entry
   window or when the market is closed. It also keeps the basics: blocked
@@ -68,7 +69,7 @@ batch that is fine order by order but breaks a limit together is caught.
 | size | (entries) under `min_order_usd` or over `max_order_usd` |
 | position | (entries) the stock would be over `max_position_pct` of the account. With `split_sizing` true the cap is `max_single_position_pct` (a missing key uses `max_position_pct`), the same ceiling trader-budget sizes against |
 | cash | (entries) the buy would leave less than the cash buffer, or need margin |
-| stop | (entries) no stop while `require_stop` is true (a bracket `stop_loss_stop_price`, or the order's plan stop); a stop on the wrong side of the entry |
+| stop | (entries) no stop while `require_stop` is true (a bracket `stop_loss_stop_price`, or the order's plan stop); a stop on the wrong side of the entry; a fresh price at or below the plan stop for a long, or at or above it for a short |
 | loss | (entries) qty x (entry minus stop) over `max_loss_per_trade_usd` |
 | reward:risk | (entries) (target minus entry) / (entry minus stop) under `min_reward_risk` |
 | daily loss | (entries) the max losses at the stops of today's entries, plus this one, over `max_daily_loss_usd` |
@@ -89,7 +90,9 @@ How the numbers work:
   market order, the HIGHER of the plan's entry and a fresh price from
   `trader/prices.json` (under 15 minutes old). A plan written at 10:15 cannot
   understate the risk at 10:55 after the price ran up. An older price is not
-  used, and it says so.
+  used, and it says so. That higher-of comparison does not excuse a fresh
+  price that is already at or below the plan stop (at or above it for a
+  short). That is a block on its own: the trade is through the stop.
 - **Daily loss** counts the full max loss of every entry placed today, win or
   lose, as trader-broker logged it. A filled record with no placed line for
   that symbol and side also counts as an entry, and a filled sell's realized

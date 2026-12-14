@@ -193,7 +193,9 @@ that draft orders to Needs approval too.
    --broker-id <id> --filled-qty Q --filled-price P` (the fill from the
    response or `get_open_position`), or `--status denied`, or `--status failed`
    with `--note`. A failed order is not retried without a new check and a new yes.
-   The log keeps the entry's max loss for trader-risk's daily limit.
+   The log keeps the entry's planned max loss (shares times |sized entry - stop|)
+   for trader-risk's daily limit. A fill that arrives without that number is
+   filled in from the sized order, or from the plan.
 
 ## Steps: while it is open, and out by the close
 
@@ -205,7 +207,13 @@ that draft orders to Needs approval too.
   `trader/portfolio.json`. Pass `--broker snapshot.json` (a file you saved from
   the broker: cash, positions, filled orders) to sync both from that snapshot.
   The tool does not call the broker. Every filled buy and sell in the snapshot
-  is logged once. trader-risk counts a filled record toward today's entries and
+  is logged once. A buy is logged with its planned max loss, shares times the
+  distance from the sized entry to the stop, so trader-risk counts it toward
+  the daily loss limit. When the position is gone (the flatten filled, the
+  stop filled, or the snapshot lists positions and this symbol is not among
+  them), `trader/plans/SYMBOL.json` is marked closed and any open flatten
+  ticket for that symbol in `trader/orders.json` is marked void, so it cannot
+  be sent later. trader-risk counts a filled record toward today's entries and
   realized loss.
 - By `flat_by` (15:55 New York), anything still open gets closed:
   1. Ask Alpaca how many shares are held: `get_open_position` (read only).

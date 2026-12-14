@@ -44,7 +44,11 @@ What blocks an entry (on top):
                 placed today (trader/state/broker.json)
   daily limit   max_orders_per_day orders placed today
   stop          no stop while "require_stop": true (a bracket stop_loss_stop_price
-                or the order's plan stop); a stop on the wrong side of the entry
+                or the order's plan stop); a stop on the wrong side of the entry;
+                a fresh price at or below the plan stop for a long (at or above
+                it for a short). Risk is still measured from the higher of the
+                plan entry and the fresh price, and that alone misses a price
+                that has already gone through the stop
   loss          qty x (entry - stop) over max_loss_per_trade_usd. The entry is
                 the limit price for a limit order, else the HIGHER of the plan's
                 entry and a fresh price (under 15 minutes old), so a stale plan
@@ -667,6 +671,16 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                 else:
                     warns.append("no stop: the max loss is not capped, so it is not counted in the daily loss")
             elif ref:
+                # The fresh price itself, not max(plan entry, fresh price). A long
+                # whose live price is already at or below the plan stop is through
+                # the stop even when the plan entry is still above it.
+                plan_stop = _f(plan.get("stop")) or stop
+                if live is not None and plan_stop and (
+                        (long and _cent(live) <= _cent(plan_stop)) or
+                        (not long and _cent(live) >= _cent(plan_stop))):
+                    later.append("stop: the live price %s is %s the plan stop %s, so the trade is "
+                                 "already through the stop"
+                                 % (_p(live), "at or below" if long else "at or above", _p(plan_stop)))
                 if (long and stop >= ref - CENT) or (not long and stop <= ref + CENT):
                     later.append("stop: the stop %s must be %s the entry %s for a %s"
                                  % (_p(stop), "below" if long else "above", _p(ref), side))

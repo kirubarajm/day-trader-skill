@@ -617,7 +617,8 @@ def describe(res):
         step = INTERVALS[res["interval"]] // 60
         if res.get("minutes_since", 0) > step and res.get("last"):
             out.append("That was %d minutes ago; the last close is $%.2f (%s bar). A late entry is a different "
-                       "trade: the price, the stop distance and the odds have moved." % (
+                       "trade: the price, the stop distance and the odds have moved. trader-budget rechecks "
+                       "it from the live price before the setup counts toward split sizing or an order is written." % (
                            res["minutes_since"], res["last"]["close"], res["last"]["bar_start"]))
         if res.get("data_note"):
             out.append(res["data_note"] + ".")

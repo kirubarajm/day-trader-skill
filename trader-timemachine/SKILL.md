@@ -148,6 +148,11 @@ the user should hear before `/trader-budget` sizes 8 shares.
   bar by bar, never tick by tick and never real time.
 - Always say the seed, so any run can be repeated.
 - One plan per run. A changed entry, stop, target or date is a new run.
+- A live-price recheck in trader-budget calls this same path
+  (`replay_from_price`) with the live price as the entry and the plan's stop
+  and target unchanged. The target-first share of the replays that hit one
+  side has to be strictly above 1/(1+R). That is the same breakeven the
+  verdict uses.
 
 ## What it never does
 

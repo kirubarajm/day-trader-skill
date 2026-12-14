@@ -67,7 +67,8 @@ requires reward:risk from that price to the original target, replays the
 time machine from the live price (trader-timemachine) and requires the
 target-first rate to beat 1/(1+R), and, when the signal is stale, requires
 the live price to still be above the breakout (the opening-range high, or
-the plan's level). A live price more than max_chase_pct past the entry is
+the plan's level; for a pre-market high breakout, the pre-market high).
+A live price more than max_chase_pct past the entry is
 skipped with no recheck. The result and the reason are printed and stored
 on the order. Pass --chart with the 5-minute bars so the replay can run.
 
@@ -133,7 +134,8 @@ DEFAULTS = {
 }
 EPS = 1e-9
 FRESH_MINUTES = 15
-SETUP_WORDS = {"orb": "opening-range breakout", "flag": "flag", "bounce": "oversold bounce"}
+SETUP_WORDS = {"orb": "opening-range breakout", "flag": "flag", "bounce": "oversold bounce",
+               "premarket_high": "pre-market high breakout"}
 
 
 class SizeError(Exception):
@@ -525,10 +527,21 @@ def signal_age_minutes(plan, now_utc):
 
 
 def breakout_level(plan):
-    """Opening-range high for a long, low for a short, else the plan's level."""
+    """Opening-range high for a long, low for a short, else the plan's level.
+
+    A pre-market high breakout uses the pre-market high (premarket.high, else
+    the plan's level), even when an opening range is also on the plan."""
     if not isinstance(plan, dict):
         return None
     long = str(plan.get("side") or "buy").lower() != "sell"
+    setup = str(plan.get("setup") or "").lower().replace("-", "_")
+    if setup == "premarket_high":
+        pm = plan.get("premarket") or {}
+        if isinstance(pm, dict):
+            v = _f(pm.get("high"))
+            if v:
+                return v
+        return _f(plan.get("level"))
     orr = plan.get("opening_range") or {}
     if isinstance(orr, dict):
         v = _f(orr.get("high" if long else "low"))
@@ -677,7 +690,10 @@ def live_gate(plan, price, cfg, now=None, replay=None, enforce_replay=False):
         level = breakout_level(plan)
         rec["breakout_level"] = None if level is None else round_cent(level)
         if level is None:
-            rec["reason"] = "a stale signal needs the opening-range high (or the plan level) and this plan has neither"
+            if str((plan or {}).get("setup") or "").lower().replace("-", "_") == "premarket_high":
+                rec["reason"] = "a stale signal needs the pre-market high and this plan has neither"
+            else:
+                rec["reason"] = "a stale signal needs the opening-range high (or the plan level) and this plan has neither"
             out["reason"] = rec["reason"]
             out["refusal"] = rec["reason"] + ". No order."
             out["recheck"] = rec

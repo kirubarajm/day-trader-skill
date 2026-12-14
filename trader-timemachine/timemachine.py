@@ -36,9 +36,12 @@ How the replays work (the reel's sim.py, same algorithm, same random draws):
      replays (pct(a, q) = sorted a at index int(q * n)). The fan chart uses a
      second run of 2,000 paths with the same seed. The histogram has 24 bins
      between the 1st and 99th percentile.
-  6. History: the plan's own rule (an opening-range breakout with the same
-     opening range, stop rule and target R) re-run on every one of those past
-     full sessions, first close beyond the range = entry, same stop-first rule.
+  6. History: the plan's own rule re-run on every one of those past full
+     sessions. An opening-range breakout uses the same opening range, stop
+     rule and target R, first close beyond the range = entry. A pre-market
+     high breakout uses the same stop and target on the first regular close
+     above that day's pre-market high, when the chart has extended-hours bars.
+     Same stop-first rule either way.
 
 The verdict line looks at the replays that hit one side (target or stop) and
 compares the target's share of them, target / (target + stop), with the share
@@ -185,9 +188,12 @@ def clock24(minutes):
 
 # ---------------------------------------------------------------- data
 
-def chart_url(sym, host="query2"):
-    return "https://%s.finance.yahoo.com/v8/finance/chart/%s?range=60d&interval=5m" % (
+def chart_url(sym, host="query2", prepost=False):
+    url = "https://%s.finance.yahoo.com/v8/finance/chart/%s?range=60d&interval=5m" % (
         host, urllib.parse.quote(sym.upper().replace(".", "-")))
+    if prepost:
+        url += "&includePrePost=true"
+    return url
 
 
 def _sleep(seconds):
@@ -200,15 +206,15 @@ def _get(url, timeout=20):
         return r.read().decode("utf-8", "replace")
 
 
-def fetch_chart(sym):
+def fetch_chart(sym, prepost=False):
     """One request for 60 days of 5-min bars. query2 first, one retry after a 429,
-    then query1 on 429 or 5xx."""
+    then query1 on 429 or 5xx. prepost asks Yahoo for extended-hours bars too."""
     last = None
     for n, host in enumerate(HOSTS):
         if n:
             _sleep(PAUSE)
         for attempt in (0, 1):
-            url = chart_url(sym, host)
+            url = chart_url(sym, host, prepost)
             try:
                 return _get(url)
             except urllib.error.HTTPError as e:
@@ -305,6 +311,39 @@ def parse_bars(result, now_utc):
         bars[ts] = {"date": local.date().isoformat(), "slot": mins // 5, "start": local.strftime("%H:%M"),
                     "o": o, "h": h, "l": l, "c": c, "v": v or 0}
     return meta, [bars[t] for t in sorted(bars)], dropped
+
+
+def parse_extended(result, now_utc):
+    """Completed 5-minute bars from 04:00 to 09:30 ET, grouped by date.
+    Empty when the chart has no extended-hours bars. The 9:30 bar is regular."""
+    meta = result.get("meta") or {}
+    stamps = result.get("timestamp") or []
+    q = ((result.get("indicators") or {}).get("quote") or [{}])[0] or {}
+    cols = [q.get(k) or [] for k in ("open", "high", "low", "close", "volume")]
+    as_of = now_utc
+    rmt = meta.get("regularMarketTime")
+    if isinstance(rmt, (int, float)) and utc_of(rmt) < as_of:
+        as_of = utc_of(rmt)
+    by_day = {}
+    for i, ts in enumerate(stamps):
+        o, h, l, c, v = [col[i] if i < len(col) else None for col in cols]
+        if ts is None or None in (o, h, l, c):
+            continue
+        ts = int(ts)
+        if ts % INTERVAL:
+            continue
+        start = utc_of(ts)
+        if start + datetime.timedelta(seconds=INTERVAL) > as_of:
+            continue
+        local = to_eastern(start)
+        mins = local.hour * 60 + local.minute
+        if mins < 4 * 60 or mins >= OPEN_MIN:
+            continue
+        by_day.setdefault(local.date().isoformat(), []).append(
+            {"h": h, "l": l, "c": c, "v": v or 0, "start": local.strftime("%H:%M")})
+    for d in by_day:
+        by_day[d].sort(key=lambda b: b["start"])
+    return by_day
 
 
 def split_sessions(bars):
@@ -490,6 +529,80 @@ def history_replay(sessions, rule, last, side="buy"):
     }
 
 
+def _load_exit():
+    mod = getattr(_load_exit, "mod", None)
+    if mod is not None:
+        return mod
+    import importlib.util
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "trader-exit", "exit.py")
+    spec = importlib.util.spec_from_file_location("trader_exit_premarket", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _load_exit.mod = mod
+    return mod
+
+
+def history_replay_premarket(sessions, extended, rule, last, side="buy"):
+    """The pre-market high rule on every past full session that has extended-hours bars.
+
+    Entry is the first regular bar (slot 0 on) that closes above that day's
+    pre-market high, up to the --until bar. Stop and target come from the same
+    exit rule as a live plan. No pre-market bars that day: not a trade.
+    """
+    long = side == "buy"
+    if not long:
+        return {"sessions": len(sessions), "triggered": 0, "rule": rule, "trades": [],
+                "note": "skipped: the pre-market high breakout plans longs only"}
+    if not any(extended.get(d) for d, _ in sessions):
+        return {"sessions": len(sessions), "triggered": 0, "rule": rule, "trades": [],
+                "note": "skipped: none of the past full sessions in this chart have extended-hours bars, "
+                        "so the pre-market high cannot be rebuilt. The replay above still uses this plan's "
+                        "entry, stop and target. Run backtest_premarket.py on bars that include pre-market."}
+    ex = _load_exit()
+    trades = []
+    for d, D in sessions:
+        pm = extended.get(d) or []
+        if not pm:
+            continue
+        oh = max(b["h"] for b in pm)
+        kk = next((i for i in range(0, last + 1) if D[i]["c"] > oh), None)
+        if kk is None:
+            continue
+        e = round(D[kk]["c"], 2)
+        try:
+            c = ex.compute(e, rule["stop_rule"], None, "r", ex.D(rule["target_r"]),
+                           pm_high=oh, trigger_low=D[kk]["l"],
+                           buffer_pct=rule.get("buffer_pct"), min_stop_pct=rule.get("min_stop_pct"))
+        except ex.PlanError:
+            continue
+        stop, target = float(c["stop"]), float(c["target"])
+        risk = float(c["risk"])
+        if risk <= 0:
+            continue
+        oc = None
+        for b in D[kk + 1:last + 1]:
+            if b["l"] <= stop:
+                oc = "stop"
+                break
+            if b["h"] >= target:
+                oc = "target"
+                break
+        cl = D[last]["c"]
+        R = float(c["target_r"]) if oc == "target" else -1.0 if oc == "stop" else (cl - float(c["entry"])) / risk
+        trades.append({"date": d, "time": clock12(OPEN_MIN + 5 * (kk + 1)), "entry": float(c["entry"]),
+                       "stop": stop, "target": target, "level": round(oh, 2),
+                       "outcome": oc or "close", "R": round(R, 2)})
+    return {
+        "sessions": len(sessions), "triggered": len(trades),
+        "target": sum(1 for x in trades if x["outcome"] == "target"),
+        "stop": sum(1 for x in trades if x["outcome"] == "stop"),
+        "close": sum(1 for x in trades if x["outcome"] == "close"),
+        "green": sum(1 for x in trades if x["R"] > 0),
+        "avg_R": round(statistics.mean(x["R"] for x in trades), 3) if trades else None,
+        "rule": rule, "trades": trades,
+    }
+
+
 # ---------------------------------------------------------------- the plan
 
 def _num(v, what):
@@ -580,8 +693,9 @@ def normalize_plan(raw, src="flags"):
     if or_min < 5 or or_min % 5 or or_min >= 390:
         raise TMError("opening_range.minutes must be a multiple of 5 (got %s)" % or_min)
     risk = (entry - stop) if long else (stop - entry)
-    return {
-        "symbol": sym, "side": side, "date": date, "setup": str(raw.get("setup") or "orb"),
+    setup = str(raw.get("setup") or "orb").replace("-", "_")
+    out = {
+        "symbol": sym, "side": side, "date": date, "setup": setup,
         "entry": entry, "entry_time": clock12(OPEN_MIN + 5 * (k + 1)), "entry_bar": k,
         "stop": stop, "target": target, "risk_per_share": round(risk, 2),
         "target_r": round(((target - entry) if long else (entry - target)) / risk, 2),
@@ -589,13 +703,45 @@ def normalize_plan(raw, src="flags"):
         "stop_rule": str(raw.get("stop_rule") or "auto"), "interval": "5m",
         "flat_by": raw.get("flat_by"), "from": src,
     }
+    if raw.get("level") not in (None, ""):
+        out["level"] = _num(raw.get("level"), "level")
+    pm = raw.get("premarket")
+    if isinstance(pm, dict) and pm.get("high") not in (None, ""):
+        out["premarket"] = {"high": _num(pm.get("high"), "premarket.high")}
+        if pm.get("low") not in (None, ""):
+            out["premarket"]["low"] = _num(pm.get("low"), "premarket.low")
+        if pm.get("volume") not in (None, ""):
+            try:
+                out["premarket"]["volume"] = int(pm.get("volume"))
+            except (TypeError, ValueError):
+                pass
+    for key in ("premarket_stop_buffer_pct", "premarket_min_stop_pct", "trigger_bar_low"):
+        if raw.get(key) not in (None, ""):
+            out[key] = float(raw.get(key))
+    return out
+
+
+def resolve_premarket_rule(plan):
+    """The stop the history replay uses for a pre-market high breakout."""
+    name = str(plan.get("stop_rule") or "auto").lower().replace("-", "_")
+    mapped = {"auto": "pm_tighter", "tighter": "pm_tighter", "pm_tighter": "pm_tighter",
+              "trigger_low": "trigger_low", "pm_buffer": "pm_buffer"}.get(name, "pm_tighter")
+    buf = plan.get("premarket_stop_buffer_pct")
+    mind = plan.get("premarket_min_stop_pct")
+    return {"setup": "premarket_high", "stop_rule": mapped, "target_r": plan["target_r"],
+            "buffer_pct": 0.15 if buf is None else buf, "min_stop_pct": 0.10 if mind is None else mind}
 
 
 def resolve_rule(plan, entry_day):
-    """The rule the history replay uses: orb, the plan's opening range, its stop rule
-    (or_mid, or_low / or_high, or 'pct' = the plan's stop distance as a percent of
-    the entry), and the plan's target R. 'auto' works the stop rule out from the
-    plan day's own opening range. None when the setup is not orb."""
+    """The rule the history replay uses.
+
+    orb: the plan's opening range, its stop rule (or_mid, or_low / or_high, or
+    'pct' = the plan's stop distance as a percent of the entry), and the plan's
+    target R. 'auto' works the stop rule out from the plan day's own opening range.
+    premarket_high: the pre-market stop (tighter by default) and the same target R.
+    None for any other setup."""
+    if str(plan.get("setup") or "").lower().replace("-", "_") == "premarket_high":
+        return resolve_premarket_rule(plan)
     if plan["setup"].lower() != "orb":
         return None
     long = plan["side"] == "buy"
@@ -749,13 +895,24 @@ def time_machine(text, plan, now_utc, replays=10000, seed=19, window=2, until=No
               band_times=[clock24(OPEN_MIN + 5 * (j + 1)) for j in range(k, last + 1)])
     rule = resolve_rule(plan, entry_day)
     plan_out = {kk: v for kk, v in plan.items() if v is not None}
-    if rule:
+    if rule and rule.get("setup") == "premarket_high":
+        plan_out["stop_rule"] = rule["stop_rule"]
+        extended = parse_extended(result, now_utc)
+        if extended:
+            history = history_replay_premarket(sessions, extended, rule, last, plan["side"])
+        else:
+            history = {"sessions": len(sessions), "triggered": 0, "rule": rule, "trades": [],
+                       "note": "skipped: this chart has no extended-hours bars, so the pre-market high "
+                               "cannot be rebuilt on past sessions. The replay above still uses this plan's "
+                               "entry, stop and target. Fetch with includePrePost, or run backtest_premarket.py "
+                               "for the historical record."}
+    elif rule:
         plan_out["stop_rule"] = rule["stop_rule"]
         history = history_replay(sessions, rule, last, plan["side"])
     else:
         history = {"sessions": len(sessions), "triggered": 0, "rule": None, "trades": [],
-                   "note": "skipped: the history replay knows the opening-range breakout (orb) only, "
-                           "this plan's setup is %r" % plan["setup"]}
+                   "note": "skipped: the history replay knows the opening-range breakout (orb) and the "
+                           "pre-market high breakout only, this plan's setup is %r" % plan["setup"]}
     last_bar = bars[-1]
     return {
         "created_by": "trader-timemachine",
@@ -808,18 +965,33 @@ def report(doc):
         % (m["avg_R"], p["risk_per_share"], ("+%g" % m["r_at_target"]), ),
         "",
     ]
-    if h.get("rule"):
+    if h.get("note") and not h.get("trades"):
+        lines.append("History: " + h["note"])
+    elif h.get("rule"):
         ru = h["rule"]
-        stop_words = {"or_mid": "opening-range midpoint", "or_low": "opening-range low",
-                      "or_high": "opening-range high"}.get(ru["stop_rule"],
-                                                           "%.2f %% from the entry" % ru.get("stop_pct", 0))
-        if h["triggered"]:
-            lines.append("History: the same rule (%d-min opening range, stop at the %s, %gR target) on each of "
-                         "those %d real sessions fired %d times: %d target, %d stop, %d neither. Average R %+.3f."
-                         % (ru["or_minutes"], stop_words, ru["target_r"], h["sessions"], h["triggered"],
-                            h["target"], h["stop"], h["close"], h["avg_R"]))
+        if ru.get("setup") == "premarket_high":
+            stop_words = {"pm_tighter": "the tighter pre-market stop",
+                          "trigger_low": "the trigger-bar low",
+                          "pm_buffer": "the pre-market high minus %.2f%%" % ru.get("buffer_pct", 0)
+                          }.get(ru["stop_rule"], ru["stop_rule"])
+            if h.get("triggered"):
+                lines.append("History: the same pre-market high rule (stop at %s, %gR target) on each of "
+                             "those %d real sessions fired %d times: %d target, %d stop, %d neither. Average R %+.3f."
+                             % (stop_words, ru["target_r"], h["sessions"], h["triggered"],
+                                h["target"], h["stop"], h["close"], h["avg_R"]))
+            else:
+                lines.append("History: the same pre-market high rule never fired in those %d sessions." % h["sessions"])
         else:
-            lines.append("History: the same rule never fired in those %d sessions." % h["sessions"])
+            stop_words = {"or_mid": "opening-range midpoint", "or_low": "opening-range low",
+                          "or_high": "opening-range high"}.get(ru["stop_rule"],
+                                                               "%.2f %% from the entry" % ru.get("stop_pct", 0))
+            if h["triggered"]:
+                lines.append("History: the same rule (%d-min opening range, stop at the %s, %gR target) on each of "
+                             "those %d real sessions fired %d times: %d target, %d stop, %d neither. Average R %+.3f."
+                             % (ru["or_minutes"], stop_words, ru["target_r"], h["sessions"], h["triggered"],
+                                h["target"], h["stop"], h["close"], h["avg_R"]))
+            else:
+                lines.append("History: the same rule never fired in those %d sessions." % h["sessions"])
     else:
         lines.append("History: " + h.get("note", "skipped."))
     lines += ["", doc["verdict"]] + list(doc.get("verdict_notes") or []) + [""]
@@ -892,10 +1064,11 @@ def _write(path, doc):
 def compute(a):
     now = parse_now(a.now)
     plan = load_plan(a, now)
+    prepost = str(plan.get("setup") or "").lower().replace("-", "_") == "premarket_high"
     if a.offline:
         text, source = read_offline(a.offline, plan["symbol"]), "offline"
     else:
-        text, source = fetch_chart(plan["symbol"]), "yahoo"
+        text, source = fetch_chart(plan["symbol"], prepost=prepost), "yahoo"
     return time_machine(text, plan, now, a.replays, a.seed, a.window, a.until, source)
 
 
@@ -946,7 +1119,9 @@ def main(argv=None):
         p.add_argument("--entry-time", help='the entry bar\'s close, e.g. "10:15 AM"')
         p.add_argument("--setup", default="orb")
         p.add_argument("--or-minutes", type=int, default=15)
-        p.add_argument("--stop-rule", default="auto", choices=["auto", "or_mid", "or_low", "or_high", "pct"])
+        p.add_argument("--stop-rule", default="auto",
+                       choices=["auto", "or_mid", "or_low", "or_high", "pct",
+                                "pm_tighter", "trigger_low", "pm_buffer"])
         p.add_argument("--replays", type=int, default=10000)
         p.add_argument("--seed", type=int, default=19)
         p.add_argument("--window", type=int, default=2, help="draw from the same time of day +- this many bars")

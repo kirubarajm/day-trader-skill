@@ -29,6 +29,12 @@ CONTRACT_CFG = {
     "allow_options": False, "allow_margin": False, "allow_short": False, "pdt_guard": False,
     "max_confirm": 200,
     "sec_user_agent": "Your Name you@example.com",
+    "premarket_breakout_enabled": False,
+    "premarket_min_volume": 100000,
+    "premarket_min_gap_pct": 1.0,
+    "premarket_stop_rule": "tighter",
+    "premarket_stop_buffer_pct": 0.15,
+    "premarket_min_stop_pct": 0.10,
 }
 # v1's rules, for the weights mode tests
 V1 = {"budget": 5000, "cash_buffer_pct": 10, "max_position_pct": 25, "max_order_usd": 2000, "min_order_usd": 5,

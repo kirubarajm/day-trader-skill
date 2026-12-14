@@ -61,7 +61,7 @@ or in the `SEC_USER_AGENT` environment variable.
 
 | command | job | what it does |
 | --- | --- | --- |
-| `/trader-scanner` | Chart Scanner | Scans thousands of charts for setups: opening-range breakouts, flags, oversold bounces. |
+| `/trader-scanner` | Chart Scanner | Scans thousands of charts for setups: opening-range breakouts, pre-market high breakouts (off by default), flags, oversold bounces. |
 | `/trader-news` | News Monitor | Tracks breaking news on every stock you watch and flags what moves it. |
 | `/trader-entry` | Entry Timer | Watches a setup bar by bar and tells you the moment to get in. |
 | `/trader-exit` | Exit Planner | Sets your stop and your target before you enter, so you know when to get out. |
@@ -149,7 +149,28 @@ python3 trader-pelosi/ptr.py index --member pelosi                     # her PTR
 
 With a $10,000 budget, a 10% cash buffer (usable cash $9,000) and a 75% ceiling ($7,500): one pass is sized up to $7,500 (75%), two passes up to $4,500 each (45%), three passes up to $3,000 each (30%). Two passes take half of the cash that can be invested, which is under the ceiling, so the ceiling only binds when a slice would be larger than it. `max_order_usd`, the max loss per trade and the daily loss limit still apply. While split sizing is on, trader-risk uses that same ceiling as its position cap, so a trade sized at the ceiling passes the position check. `size.py --plans DIR` screens every plan in that directory against the fresh prices and writes the survivor count to `trader/state/passes.json`. `--passes N` is only the pre-check count, and the screen wins when both are given. Leave both out and the plan being sized counts as the one pass, unless today's `passes.json` already has the survivor count.
 
-`chase_recheck_pct` (0.5), `stale_signal_minutes` (15) and `max_chase_pct` (2.0) are the live-price recheck. A missing key uses that default, and 0 turns that one check off. When the live price is more than `chase_recheck_pct` above the planned entry, or the signal is older than `stale_signal_minutes`, the trade is rechecked before it is ordered and before it counts as a pass: the opening-range stop stays, the size is redone from the live price inside the same dollar caps, reward:risk from that price to the original target has to meet `min_reward_risk`, the time machine is replayed from the live price and the target-first rate has to beat 1/(1+R), and a stale signal also has to be still above the breakout (the opening-range high, or the plan's level). A live price more than `max_chase_pct` past the entry is skipped with no recheck. A fresh price at or below the plan stop is a hard block, in sizing and in trader-risk. The recheck result and the reason are printed and stored on the plan and on the order. Pass `--chart` with the 5-minute bars so the replay can run.
+`chase_recheck_pct` (0.5), `stale_signal_minutes` (15) and `max_chase_pct` (2.0) are the live-price recheck. A missing key uses that default, and 0 turns that one check off. When the live price is more than `chase_recheck_pct` above the planned entry, or the signal is older than `stale_signal_minutes`, the trade is rechecked before it is ordered and before it counts as a pass: the opening-range stop stays, the size is redone from the live price inside the same dollar caps, reward:risk from that price to the original target has to meet `min_reward_risk`, the time machine is replayed from the live price and the target-first rate has to beat 1/(1+R), and a stale signal also has to be still above the breakout (the opening-range high, or the plan's level; for this setup, the pre-market high). A live price more than `max_chase_pct` past the entry is skipped with no recheck. A fresh price at or below the plan stop is a hard block, in sizing and in trader-risk. The recheck result and the reason are printed and stored on the plan and on the order. Pass `--chart` with the 5-minute bars so the replay can run.
+
+`premarket_breakout_enabled` is false unless you set it. A missing key stays off, so the morning scan is unchanged. The other new keys, used only by this setup, are `premarket_min_volume` (100000 shares), `premarket_min_gap_pct` (1, the last pre-market price versus the prior close), `premarket_stop_rule` (`tighter`), `premarket_stop_buffer_pct` (0.15) and `premarket_min_stop_pct` (0.10). `tighter` puts the stop at the higher of the trigger bar's low and the pre-market high minus the buffer (closer to the entry), then moves it down if that is nearer than the minimum distance. The target is the usual one: 2R, or `min_reward_risk` when that is higher, unless you pass `--target`.
+
+The morning routine is not changed here (Trader owns routines). When the key is true it would call, after the open's first 5-minute bar can close:
+
+```bash
+python3 trader-scanner/scan.py premarket          # candidates: gap and pre-market volume
+python3 trader-entry/entry.py check TICKER --setup premarket_high
+python3 trader-exit/exit.py plan --write          # stop from premarket_stop_rule
+```
+
+`scan.py premarket` with the key false prints that the setup is off and writes nothing. `--enable` runs one scan without turning the key on. The entry is the first regular-session 5-minute bar (9:30-16:00 ET) that closes above that day's pre-market high (4:00-9:30 ET). The earliest signal is the 9:30 bar's close, about 9:35. A symbol with no pre-market bars is skipped. `no_entries_before` (09:45) still blocks an order in trader-risk; it does not move this signal off the first bar. `no_entries_after` still applies.
+
+Replay the rule on saved 5-minute bars that include pre-market, and compare it with the opening-range breakout on the same days:
+
+```bash
+python3 trader-timemachine/backtest_premarket.py --offline tests/fixtures/trader-timemachine/premarket-sample.json
+python3 trader-timemachine/backtest_premarket.py --symbols TSLA,NVDA --from 2026-11-01 --to 2026-12-12
+```
+
+The second command reads Yahoo (`includePrePost=true`, about 60 days of 5-minute bars). It does not place an order. Win rate is the share of trades with R above 0. Expectancy is the average R per trade.
 
 ```bash
 python3 -m unittest discover -s tests -v
@@ -211,7 +232,7 @@ trader-scanner/     SKILL.md, scan.py
 trader-news/        SKILL.md, news.py
 trader-entry/       SKILL.md, entry.py
 trader-exit/        SKILL.md, exit.py
-trader-timemachine/ SKILL.md, timemachine.py
+trader-timemachine/ SKILL.md, timemachine.py, backtest_premarket.py
 trader-risk/        SKILL.md, check.py
 trader-budget/      SKILL.md, size.py, config.example.json, targets.example.json
 trader-broker/      SKILL.md, ticket.py, claude_desktop_config.example.json

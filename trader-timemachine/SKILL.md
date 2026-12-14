@@ -80,7 +80,15 @@ bars), `--offline FILE` (a saved Yahoo chart JSON, `.json` or `.json.gz`),
    more: "Strongly toward" one of them. So a 2R plan with target first
    24.1 % and stop first 50.5 % is close to break-even (it needs 33 % of
    the 74.6 % that hit a side, and got 32 %), not a loser.
-6. **Below the verdict**, when it applies: a line when more than 40 % of the
+6. **A pre-market high plan** (`setup` `premarket_high`) uses this same
+   replay. The Monte Carlo path does not change: it starts at the entry and
+   walks the stop and the target. The breakout level on a live-price recheck
+   is the pre-market high (`premarket.high`, else `level`), not an opening
+   range that might also be on the plan. History re-runs the same stop and
+   target on past sessions only when the chart includes extended-hours bars
+   (the live fetch asks for them with `includePrePost=true`). Without those
+   bars the forward replay still runs and the history line says it was skipped.
+7. **Below the verdict**, when it applies: a line when more than 40 % of the
    replays hit neither (the price at `--until` decides those), and the
    average R when its sign goes against the lean. Those can only point the
    other way because of the replays that hit neither.
@@ -137,6 +145,30 @@ side. It did in 53.6 %. The replays came out close to a coin flip, and the
 real history was slightly worse than even. That is the honest answer for this setup, and it is what
 the user should hear before `/trader-budget` sizes 8 shares.
 
+## Historical replay of the pre-market high
+
+`backtest_premarket.py` is the record of the rule on real sessions, not the
+10,000-path simulation. Give it 5-minute bars that include pre-market
+(4:00-9:30 ET). For each symbol and day it finds the first regular close
+above that day's pre-market high, applies the pre-market stop and the target
+R, and walks the rest of the session to the flat-by time. It runs the
+15-minute opening-range breakout (midpoint stop, same target R) on those
+same days and prints both: trades, win rate (R above 0), average R, and
+expectancy (average R per trade). A symbol-day with no pre-market bars is
+skipped and the reason is counted. The tests use
+`tests/fixtures/trader-timemachine/premarket-sample.json` and do not touch
+the network.
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/backtest_premarket.py" --offline tests/fixtures/trader-timemachine/premarket-sample.json
+python3 "${CLAUDE_SKILL_DIR}/backtest_premarket.py" --symbols TSLA,NVDA --from 2026-11-01 --to 2026-12-12
+```
+
+The second command fetches Yahoo (`range=60d&interval=5m&includePrePost=true`).
+Yahoo keeps about 60 days of 5-minute bars. It does not place an order.
+`--target-r` defaults to 2, or to `min_reward_risk` when that is higher.
+`--stop-rule`, `--buffer-pct` and `--min-stop-pct` override the config keys.
+
 ## Rules
 
 - Every number comes from the run. Never round a coin flip up into an edge.
@@ -148,11 +180,12 @@ the user should hear before `/trader-budget` sizes 8 shares.
   bar by bar, never tick by tick and never real time.
 - Always say the seed, so any run can be repeated.
 - One plan per run. A changed entry, stop, target or date is a new run.
-- A live-price recheck in trader-budget calls this same path
+-   A live-price recheck in trader-budget calls this same path
   (`replay_from_price`) with the live price as the entry and the plan's stop
   and target unchanged. The target-first share of the replays that hit one
   side has to be strictly above 1/(1+R). That is the same breakeven the
-  verdict uses.
+  verdict uses. On a pre-market high plan the stale-signal check uses the
+  pre-market high as the breakout level.
 
 ## What it never does
 

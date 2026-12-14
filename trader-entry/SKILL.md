@@ -4,15 +4,16 @@ description: >-
   Entry Timer. Watches a setup bar by bar and tells you the moment to get in.
   Reads free Yahoo 1-minute or 5-minute bars, builds the opening range (the
   first 15 minutes by default) and calls the entry on the first completed bar
-  that CLOSES above the range high, or above a level you give it (like a
-  20-day high from the scanner), with an optional volume check. Says waiting
+  that CLOSES above the range high, above a level you give it (like a
+  20-day high from the scanner), or above the pre-market high (the first
+  regular 5-minute close, from about 9:35), with an optional volume check. Says waiting
   and how far, triggered with the time and the price, expired, or not open
   yet, and writes trader/entry.json for /trader-exit. Long side only. It never
   places an order. Use when the user says "tell me when to get in", "watch
   TSLA", "has it broken out", "did it break the opening range", "entry
   signal", "time my entry", "check my watchlist", or after /trader-scanner
   and /trader-news, before /trader-exit.
-argument-hint: "[TICKER] [--setup orb|level] [--interval 5m|1m]"
+argument-hint: "[TICKER] [--setup orb|level|premarket_high] [--interval 5m|1m]"
 ---
 
 # trader-entry
@@ -30,6 +31,7 @@ people money, and a clean signal does not change that.
 python3 "${CLAUDE_SKILL_DIR}/entry.py" check TSLA                  # 15-minute opening range, 5-minute bars
 python3 "${CLAUDE_SKILL_DIR}/entry.py" check TSLA --write          # also save trader/entry.json
 python3 "${CLAUDE_SKILL_DIR}/entry.py" check TSLA --setup level --level 371.20
+python3 "${CLAUDE_SKILL_DIR}/entry.py" check TSLA --setup premarket_high
 python3 "${CLAUDE_SKILL_DIR}/entry.py" check TSLA --interval 1m --min-volume-x 1.5
 python3 "${CLAUDE_SKILL_DIR}/entry.py" watch TSLA --until 15:30    # one line per closed bar, stops on the trigger
 python3 "${CLAUDE_SKILL_DIR}/entry.py" watchlist                   # every hit in trader/watchlist.json
@@ -56,9 +58,22 @@ day bar by bar without waiting.
   9:30, 9:35 and 9:40 five-minute bars, or fifteen 1-minute bars. The level
   to beat is the range high.
 - **Level.** A price you give, like a 20-day high from `/trader-scanner`.
+- **Pre-market high (`premarket_high`).** The level is the high of the
+  extended-hours bars from 4:00 to 9:30 ET the same day (Yahoo
+  `includePrePost=true`, or those bars in an `--offline` file). The trigger
+  is the first regular-session bar, from the 9:30 bar on, that CLOSES above
+  that high. The earliest signal is that bar's close, about 9:35. A wick
+  does not count. A close exactly at the high does not count. No pre-market
+  bars: status no-data, and the reason says so. `no_entries_before` does not
+  move this signal (the first bar is the rule). trader-risk still blocks a
+  new order before that clock. `no_entries_after` still ends the setup.
+  The written signal uses `setup` `premarket_high`, `level` = the pre-market
+  high, and `time` = the bar's close, plus `premarket` (high, low, volume)
+  and `trigger_bar_low` for the exit.
 - **The trigger** is the first completed bar after the range that CLOSES
-  above the level. A wick above is not a trigger. A close exactly at the
-  level is not above it.
+  above the level (for an opening-range breakout, after the range; for a
+  pre-market high, from 9:30). A wick above is not a trigger. A close exactly
+  at the level is not above it.
 - **The time** is that bar's close time (the 10:10 bar closes at 10:15 AM).
   The price is its close, to the cent.
 - **Only closed bars count.** A bar is closed when the clock passes its start

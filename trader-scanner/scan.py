@@ -52,6 +52,15 @@ orb       Opening-range breakouts, 5-minute bars. The range is the first
           bar from 9:30 to the cutoff is there (a missing bar is a halt or no
           trades). Floors: --min-price 5 (last close), --min-volume 0.
 
+premarket Pre-market high candidates. Off unless trader/config.json has
+          premarket_breakout_enabled true, or you pass --enable. One v8 chart
+          per symbol with includePrePost=true. Pre-market is 4:00-9:30 ET:
+          high, low and volume of those 5-minute bars. A symbol with no
+          pre-market bars is skipped, with the reason. The rest are ranked by
+          gap vs the prior close, after premarket_min_volume (100000) and
+          premarket_min_gap_pct (1). This is a candidate list. The entry is
+          the first regular-session close above that high, from 9:35.
+
 Bars: null closes are dropped, a bar off the 5-minute grid (the live tick,
 like 10:49:45) is dropped, and a bar counts only once it is complete
 (start + 5 minutes <= the clock). Times are New York (ET). --now pins the
@@ -94,6 +103,12 @@ MAX_CONFIRM = 200   # stage-2 v8 charts per orb scan, most traded first
 MIN_DAILY_BARS = 30
 DEFAULT_UNIVERSE = "trader/universe.txt"
 NOTE = "A scan is a list of charts that match a rule, not a list of stocks to buy."
+# Pre-market high breakout is off unless the config says otherwise. New keys only.
+PM_DEFAULTS = {
+    "premarket_breakout_enabled": False,
+    "premarket_min_volume": 100000,
+    "premarket_min_gap_pct": 1.0,
+}
 
 NYSE_HOLIDAYS = {
     "2026-01-01": "New Year's Day",
@@ -123,6 +138,7 @@ NYSE_EARLY_CLOSE = {  # 1:00 p.m. ET
     "2027-11-26": "day after Thanksgiving",
 }
 CALENDAR_YEARS = (2026, 2027)
+PM_START = datetime.time(4, 0)
 OPEN = datetime.time(9, 30)
 CLOSE = datetime.time(16, 0)
 EARLY = datetime.time(13, 0)
@@ -278,8 +294,11 @@ def spark_path(symbols, rng, interval):
         ",".join(to_yahoo(s) for s in symbols), rng, interval)
 
 
-def chart_path(sym, rng, interval):
-    return "/v8/finance/chart/%s?range=%s&interval=%s" % (to_yahoo(sym), rng, interval)
+def chart_path(sym, rng, interval, prepost=False):
+    path = "/v8/finance/chart/%s?range=%s&interval=%s" % (to_yahoo(sym), rng, interval)
+    if prepost:
+        path += "&includePrePost=true"
+    return path
 
 
 # ---------------------------------------------------------------- parsing
@@ -739,6 +758,139 @@ def scan_orb(stage1, symbols, day, cutoff, or_minutes, min_price=0.0, min_volume
     return hits, counts, failed
 
 
+# ---------------------------------------------------------------- pre-market high candidates
+
+def pm_setting(cfg, key):
+    """Config value, or the default when the key is missing. Does not change other keys."""
+    if isinstance(cfg, dict) and key in cfg and cfg.get(key) not in (None, ""):
+        return cfg.get(key)
+    return PM_DEFAULTS[key]
+
+
+def premarket_on(cfg, enable=False):
+    """True when the user passed --enable or premarket_breakout_enabled is on."""
+    if enable:
+        return True
+    v = pm_setting(cfg, "premarket_breakout_enabled")
+    if isinstance(v, str):
+        return v.strip().lower() in ("1", "true", "yes", "on")
+    return bool(v)
+
+
+def premarket_bars(series, day, cutoff):
+    """Completed 5-minute bars from 04:00 inclusive to 09:30 exclusive on `day`.
+    A bar counts when it has a high and a low and its close time is at or before cutoff."""
+    out = {}
+    hs, ls, vs = series.get("h"), series.get("l"), series.get("v")
+    for i, ts in enumerate(series["t"]):
+        c = series["c"][i]
+        if c is None:
+            continue
+        et = ts_to_eastern(ts)
+        if et.date() != day or et.second or et.minute % BAR_MIN:
+            continue
+        if et.time() < PM_START or et.time() >= OPEN:
+            continue
+        if et + datetime.timedelta(minutes=BAR_MIN) > cutoff:
+            continue
+        h = None if not hs or i >= len(hs) or hs[i] is None else float(hs[i])
+        lo = None if not ls or i >= len(ls) or ls[i] is None else float(ls[i])
+        if h is None or lo is None:
+            continue
+        vol = 0
+        if vs and i < len(vs) and vs[i]:
+            vol = vs[i]
+        out[et] = {"start": et, "c": float(c), "h": h, "l": lo, "v": vol}
+    return [out[k] for k in sorted(out)]
+
+
+def prior_close(series, day):
+    """Yesterday's regular close: chartPreviousClose, else previousClose, else the last regular bar before `day`."""
+    meta = series.get("meta") or {}
+    for key in ("chartPreviousClose", "previousClose"):
+        v = meta.get(key)
+        if isinstance(v, (int, float)) and v > 0:
+            return float(v)
+    last = None
+    for i, ts in enumerate(series["t"]):
+        c = series["c"][i]
+        if c is None:
+            continue
+        et = ts_to_eastern(ts)
+        if et.date() >= day or et.second or et.minute % BAR_MIN:
+            continue
+        if et.time() < OPEN or et.time() >= CLOSE:
+            continue
+        if last is None or et > last[0]:
+            last = (et, float(c))
+    return last[1] if last else None
+
+
+def scan_premarket(data, symbols, day, cutoff, min_price, min_pm_volume, min_gap_pct):
+    """Rank symbols by the pre-market gap, after the volume and gap filters.
+
+    A symbol with no completed pre-market bars is skipped, with a reason.
+    Returns (hits, counts, skipped). Hits are candidates, not entries: the
+    entry is the first regular 5-minute close above pm_high.
+    """
+    counts = {"requested": len(symbols), "fetched": 0, "skipped": 0, "hits": 0}
+    hits, skipped = [], []
+    for sym in symbols:
+        s = data.get(sym)
+        if not s:
+            continue
+        counts["fetched"] += 1
+        bars = premarket_bars(s, day, cutoff)
+        if not bars:
+            skipped.append({"symbol": sym, "reason": "no pre-market bars"})
+            continue
+        high = max(b["h"] for b in bars)
+        low = min(b["l"] for b in bars)
+        volume = int(sum(b["v"] for b in bars))
+        last = bars[-1]["c"]
+        if last < min_price:
+            skipped.append({"symbol": sym, "reason": "pre-market price %.2f is under the %s floor" % (last, _n(min_price))})
+            continue
+        if volume < min_pm_volume:
+            skipped.append({"symbol": sym, "reason": "pre-market volume %s is under premarket_min_volume %s"
+                            % ("{:,}".format(volume), "{:,}".format(int(min_pm_volume)))})
+            continue
+        prev = prior_close(s, day)
+        if prev is None:
+            skipped.append({"symbol": sym, "reason": "no prior close, so the gap cannot be measured"})
+            continue
+        gap = (last / prev - 1.0) * 100.0
+        if gap < min_gap_pct:
+            skipped.append({"symbol": sym, "reason": "gap %.2f%% is under premarket_min_gap_pct %s" % (gap, _n(min_gap_pct))})
+            continue
+        hits.append({"symbol": sym, "setups": ["premarket_high"], "price": round(last, 2),
+                     "pm_high": round(high, 2), "pm_low": round(low, 2), "pm_volume": volume,
+                     "prior_close": round(prev, 2), "gap_pct": round(gap, 2), "level": round(high, 2),
+                     "bars": len(bars)})
+    hits.sort(key=lambda h: (-h["gap_pct"], -h["pm_volume"], h["symbol"]))
+    counts["skipped"] = len(skipped)
+    counts["hits"] = len(hits)
+    return hits, counts, skipped
+
+
+def premarket_window(now_utc, explicit_day=None):
+    """(day, cutoff naive ET) for a pre-market candidate scan."""
+    now = to_eastern(now_utc)
+    day = explicit_day or now.date()
+    ok, why = trading_day(day)
+    if not ok:
+        raise ScanError("No session on %s (%s): the market is closed. Run the pre-market scan on a trading day, "
+                        "or replay one with --offline and --now." % (day_label(day), why))
+    if explicit_day is None:
+        first = datetime.datetime.combine(day, datetime.time(4, 5))
+        if now < first:
+            raise ScanError("It is %s ET: pre-market starts at 4:00 and the first 5-minute bar closes at 4:05."
+                            % clock_label(now))
+        return day, now.replace(second=0, microsecond=0)
+    # A past day, or an offline file: the pre-market session has finished.
+    return day, datetime.datetime.combine(day, OPEN)
+
+
 # ---------------------------------------------------------------- fetching
 
 def progress(a, msg):
@@ -1051,6 +1203,118 @@ def _p(x):
     return "{:,.2f}".format(x)
 
 
+def _num_setting(v, name):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        raise ScanError("%s must be a number, got %r" % (name, v))
+
+
+def cmd_premarket(a):
+    """Rank pre-market candidates. Off unless the config key is true or --enable is passed."""
+    t0 = time.time()
+    cfg = read_config(getattr(a, "config", None) or "trader/config.json")
+    if not premarket_on(cfg, getattr(a, "enable", False)):
+        print("Pre-market high breakout is off (premarket_breakout_enabled is false). "
+              "The morning routine leaves it off. Turn the key on in trader/config.json, or pass --enable, to scan.")
+        return 1
+    now = parse_now(a.now)
+    min_pm = int(_num_setting(a.min_pm_volume if a.min_pm_volume is not None else pm_setting(cfg, "premarket_min_volume"),
+                              "premarket_min_volume"))
+    min_gap = _num_setting(a.min_gap if a.min_gap is not None else pm_setting(cfg, "premarket_min_gap_pct"),
+                           "premarket_min_gap_pct")
+    if min_pm < 0:
+        raise ScanError("premarket_min_volume must be 0 or more, got %s" % min_pm)
+    cap = resolve_max_confirm(a.max_confirm, cfg)
+    data = failed = None
+    explicit_day = None
+    offline_syms = None
+    if a.offline:
+        data, failed = load_offline(a.offline)
+        offline_syms = sorted(set(data) | set(failed))
+        if not a.now:
+            days = []
+            for s in data.values():
+                if s.get("t"):
+                    days.append(ts_to_eastern(s["t"][-1]).date())
+            if not days:
+                raise ScanError("offline replay: the file has no bars")
+            explicit_day = max(days)
+    day, cutoff = premarket_window(now, explicit_day)
+    symbols = read_symbols(a, offline_syms)
+    not_checked = 0
+    if cap and len(symbols) > cap:
+        not_checked = len(symbols) - cap
+        symbols = symbols[:cap]
+    if not a.offline:
+        today = to_eastern(parse_now(None)).date()
+        back = (today - day).days
+        if back > 59:
+            raise ScanError("Yahoo's free 5-minute history is short: replay %s with --offline" % day.isoformat())
+        rng = "1d" if back <= 0 else "5d" if back <= 5 else "1mo"
+        progress(a, "Pre-market scan: 5-minute bars with extended hours for %s symbols..."
+                 % "{:,}".format(len(symbols)))
+        data, failed = {}, {}
+        for i, sym in enumerate(symbols):
+            if i and a.pause:
+                SLEEP(a.pause)
+            try:
+                data[sym] = parse_chart(yahoo_get(chart_path(sym, rng, "%dm" % BAR_MIN, True)), sym)
+            except ScanError as e:
+                failed[sym] = str(e)
+            if len(symbols) > 25 and (i + 1) % 50 == 0:
+                progress(a, "  %d of %d charts" % (i + 1, len(symbols)))
+    hits, counts, skipped = scan_premarket(data, symbols, day, cutoff, a.min_price, min_pm, min_gap)
+    failed = dict(failed or {})
+    nfailed = len([s for s in symbols if s in failed])
+    as_of = "%s %s ET" % (day.isoformat(), cutoff.strftime("%H:%M"))
+    doc = {"created_by": "trader-scanner", "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "mode": "premarket",
+           "setup": "premarket_high", "as_of": as_of, "universe": len(symbols) + not_checked,
+           "scanned": counts["fetched"], "failed": nfailed, "not_checked": not_checked, "source": "yahoo",
+           "interval": "%dm" % BAR_MIN,
+           "filters": {"min_price": a.min_price, "premarket_min_volume": min_pm, "premarket_min_gap_pct": min_gap},
+           "note": NOTE, "hits": hits, "skipped": skipped}
+    if a.offline:
+        doc["offline"] = os.path.basename(str(a.offline).rstrip("/"))
+    if not a.no_write:
+        write_json(a.out, doc)
+    if a.json:
+        print(json.dumps(dict(doc, counts=counts, seconds=round(time.time() - t0, 1)), indent=2))
+        return 0 if hits else 1
+    print("Pre-market high scan, %s %s ET: high, low and volume from 4:00-9:30 ET, 5-minute bars, Yahoo."
+          % (day_label(day), clock_label(cutoff)))
+    print("A hit is a candidate (gap at least %s%%, pre-market volume at least %s). "
+          "The entry is the first regular 5-minute close above that high, from 9:35 ET."
+          % (_n(min_gap), "{:,}".format(min_pm)))
+    print("Fetched %s of %s charts%s; %s skipped."
+          % ("{:,}".format(counts["fetched"]), "{:,}".format(len(symbols)),
+             (" (%s failed or had no data)" % "{:,}".format(nfailed)) if nfailed else "",
+             "{:,}".format(counts["skipped"])))
+    if not_checked:
+        print("PARTIAL: %s symbols were not checked (only the first %s; --max-confirm 0 checks all)."
+              % ("{:,}".format(not_checked), "{:,}".format(cap)))
+    if hits:
+        print("%d candidate%s, largest gap first:" % (len(hits), "" if len(hits) == 1 else "s"))
+        for h in hits[:a.show]:
+            print("  %-6s %10s  pre-market %s to %s  volume %s  gap %+.2f%%" % (
+                h["symbol"], money(h["price"]), _p(h["pm_low"]), _p(h["pm_high"]),
+                "{:,}".format(h["pm_volume"]), h["gap_pct"]))
+        if len(hits) > a.show:
+            print("  ... and %d more in the watchlist (--show N for more)." % (len(hits) - a.show))
+    else:
+        print("No symbol passed the pre-market gap and volume filters.")
+    if skipped:
+        print("Skipped %d:" % len(skipped))
+        for row in skipped[:8]:
+            print("  %-6s %s" % (row["symbol"], row["reason"]))
+        if len(skipped) > 8:
+            print("  ... and %d more in the watchlist." % (len(skipped) - 8))
+    if not a.no_write:
+        print("Wrote %s (mode premarket, %d hit%s)." % (a.out, len(hits), "" if len(hits) == 1 else "s"))
+    print(NOTE + " Next, if you take one: /trader-entry TICKER --setup premarket_high, then /trader-exit.")
+    return 0 if hits else 1
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Chart Scanner (trader-scanner): daily setups and opening-range breakouts.")
     sub = ap.add_subparsers(dest="cmd")
@@ -1090,12 +1354,23 @@ def main(argv=None):
     p.add_argument("--at", help="cut the clock at this New York time, HH:MM")
     p.add_argument("--until", help="no new entries after HH:MM (default: config no_entries_after, 15:30)")
     p.add_argument("--config", default="trader/config.json")
+    p = sub.add_parser("premarket", help="pre-market high candidates (off unless enabled)")
+    common(p, 5.0, 0)
+    p.add_argument("--enable", action="store_true",
+                   help="run this scan even when premarket_breakout_enabled is false")
+    p.add_argument("--min-pm-volume", type=int, default=None,
+                   help="minimum pre-market share volume (default: config premarket_min_volume, or 100000)")
+    p.add_argument("--min-gap", type=float, default=None,
+                   help="minimum gap vs the prior close, in percent (default: config premarket_min_gap_pct, or 1)")
+    p.add_argument("--max-confirm", type=int, default=None,
+                   help="symbols to fetch, first in the list (default: config max_confirm, or %d; 0 = all)" % MAX_CONFIRM)
+    p.add_argument("--config", default="trader/config.json")
     a = ap.parse_args(argv)
     if not a.cmd:
         ap.print_help()
         return 1
     try:
-        return {"universe": cmd_universe, "daily": cmd_daily, "orb": cmd_orb}[a.cmd](a)
+        return {"universe": cmd_universe, "daily": cmd_daily, "orb": cmd_orb, "premarket": cmd_premarket}[a.cmd](a)
     except ScanError as e:
         print("scan.py: %s" % e, file=sys.stderr)
         return 1

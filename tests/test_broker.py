@@ -254,7 +254,8 @@ class Flow(unittest.TestCase):
     def test_blocked_orders_are_never_ready(self):
         self.assertEqual(self.run_risk(now="2026-10-19 09:40"), 1)
         code, text, _ = run(self.args("show", "--index", "1", now="2026-10-19 09:40"))
-        self.assertIn("BLOCKED by trader-risk: window: no new entries before 09:45", text)
+        self.assertIn("must not be sent", text)
+        self.assertIn("no new entries before 09:45", text)
         code, _, _ = run(self.args("approve", "--index", "1", "--reply", "yes", now="2026-10-19 09:40"))
         self.assertEqual(code, 1)
 

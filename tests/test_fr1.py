@@ -50,7 +50,7 @@ def run_ticket(argv):
 def rules(**over):
     c = {
         "budget": 98.44, "cash_buffer_pct": 10, "max_position_pct": 75,
-        "split_sizing": True, "max_single_position_pct": 75,
+        "split_sizing": True, "max_single_position_pct": 75, "position_cap_headroom_pct": 0,
         "max_order_usd": 100000, "min_order_usd": 5,
         "max_loss_per_trade_usd": 100000, "max_daily_loss_usd": 100000,
         "max_trades_per_day": 3, "min_reward_risk": 1.0, "fractional": True,

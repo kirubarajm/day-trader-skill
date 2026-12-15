@@ -541,7 +541,7 @@ def read_symbol_plan(plan_path, symbol):
             continue
         if str(doc.get("symbol") or "").upper() != symbol:
             continue
-        if doc.get("status") == "stale":
+        if doc.get("status") in ("stale", "blocked"):
             continue
         return doc
     return None
@@ -564,11 +564,11 @@ def held_symbols(portfolio_path):
 
 
 def plan_is_live(plan):
-    """A plan with no status is the legacy file and still counts. proposed, stale
-    and closed are not open positions."""
+    """A plan with no status is the legacy file and still counts. proposed, stale,
+    blocked and closed are not open positions."""
     if not isinstance(plan, dict) or not plan.get("symbol"):
         return False
-    if plan.get("status") in ("stale", "proposed", "closed"):
+    if plan.get("status") in ("stale", "proposed", "closed", "blocked"):
         return False
     return True
 

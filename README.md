@@ -118,7 +118,10 @@ An example, the trade in the reel: Tesla, Monday October 19 2026, real data.
    server, paper account by default), and Claude's own "Allow once / Deny"
    card asks you one more time.
 9. **`/trader-alerts`** rings on the stop, the target and at 3:55 PM to
-   flatten whatever is still open.
+   flatten whatever is still open. After each fill, register that symbol
+   with `alerts.py add --from-plan --symbol SYM` (its plan is
+   `trader/plans/SYM.json`; a stale `trader/plan.json` for another ticker
+   is not used) and then run `alerts.py check`.
 
 ## The tools
 
@@ -137,7 +140,7 @@ python3 trader-timemachine/timemachine.py run --write                  # 10,000 
 python3 trader-budget/size.py --write                                  # -> trader/orders.json
 python3 trader-risk/check.py                                           # PASS / BLOCK per order
 python3 trader-broker/ticket.py show                                   # the tickets, READY or not
-python3 trader-alerts/alerts.py add --from-plan                        # stop, target, flat by close
+python3 trader-alerts/alerts.py add --from-plan --symbol CCEP          # that fill's stop, target, flat by close
 python3 trader-alerts/alerts.py check                                  # rings what hit, once
 python3 trader-analyst/facts.py TSLA                                   # quarters, growth, EPS
 python3 trader-pelosi/ptr.py index --member pelosi                     # her PTRs this year
@@ -148,6 +151,8 @@ python3 trader-pelosi/ptr.py index --member pelosi                     # her PTR
 `split_sizing` is off unless you set it to true, and a missing key stays off. Each trade is then capped at `max_position_pct` of the smaller of the budget and the live account, the same as before. Turn it on when the morning run can pass several setups through the time machine. The order of operations is the morning filter, then the fresh-price reward:risk check and any live-price recheck, then the split. N is how many setups survived that live-price check, and it is never more than the trades still left that day (`max_trades_per_day` minus entries already placed). A setup that fails the fresh price does not take a slot, so a sole survivor is sized up to the single-trade ceiling. Each trade is sized at the lesser of two amounts: usable cash divided by N, and that ceiling. Usable cash is the budget, or the cash on hand when that is lower, minus the cash buffer. The ceiling is `max_single_position_pct` of that same account total. When the key is missing it equals `max_position_pct`, so one pass does not get larger unless you set a higher ceiling. The example sets both percents to 75.
 
 With a $10,000 budget, a 10% cash buffer (usable cash $9,000) and a 75% ceiling ($7,500): one pass is sized up to $7,500 (75%), two passes up to $4,500 each (45%), three passes up to $3,000 each (30%). Two passes take half of the cash that can be invested, which is under the ceiling, so the ceiling only binds when a slice would be larger than it. `max_order_usd`, the max loss per trade and the daily loss limit still apply. While split sizing is on, trader-risk uses that same ceiling as its position cap, so a trade sized at the ceiling passes the position check. `size.py --plans DIR` screens every plan in that directory against the fresh prices and writes the survivor count to `trader/state/passes.json`. `--passes N` is only the pre-check count, and the screen wins when both are given. Leave both out and the plan being sized counts as the one pass, unless today's `passes.json` already has the survivor count.
+
+`position_cap_headroom_pct` (default 0.5, percentage points; a missing key uses 0.5; `0` disables it) applies only when that percent cap is what limits the size. The shares are then sized to (cap - headroom)% , so one pass at a 75% ceiling is sized to 74.5% ($7,450, 74 whole shares of a $100 stock) instead of sitting on the line trader-risk blocks above. A small move between the quote used for sizing and the price at the final check then stays under the cap. It does not shrink `max_order_usd` or the cash-divided-by-N slice, and the risk check still uses the full percent. If the final check's only failure is that position cap, and the quantity is fractional or whole shares can drop by at least one and stay above zero, the quantity is trimmed to the largest that fits, the dollars and the max loss are recomputed, and every check runs again. The ticket and the check output record `trimmed from X to Y because ...`. Any other failure (reward:risk, a price through the stop, a loss limit, the entry window) still blocks, and the quantity is never raised. A blocked entry is marked `blocked` on its proposed ticket, with the reason and the time, and the plan status is `blocked`, not `live`. `ticket.py` will not send a closed or blocked ticket.
 
 `chase_recheck_pct` (0.5), `stale_signal_minutes` (15) and `max_chase_pct` (2.0) are the live-price recheck. A missing key uses that default, and 0 turns that one check off. When the live price is more than `chase_recheck_pct` above the planned entry, or the signal is older than `stale_signal_minutes`, the trade is rechecked before it is ordered and before it counts as a pass: the opening-range stop stays, the size is redone from the live price inside the same dollar caps, reward:risk from that price to the original target has to meet `min_reward_risk`, the time machine is replayed from the live price and the target-first rate has to beat 1/(1+R), and a stale signal also has to be still above the breakout (the opening-range high, or the plan's level; for this setup, the pre-market high). A live price more than `max_chase_pct` past the entry is skipped with no recheck. A fresh price at or below the plan stop is a hard block, in sizing and in trader-risk. The recheck result and the reason are printed and stored on the plan and on the order. Pass `--chart` with the 5-minute bars so the replay can run.
 

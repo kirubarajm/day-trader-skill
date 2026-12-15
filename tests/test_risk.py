@@ -348,7 +348,11 @@ class FractionalQty(unittest.TestCase):
 
         over = fit + 0.02
         o2 = bracket("EXP", ("%.6f" % over).rstrip("0"), price, price - 1, price + 1)
-        self.assertIn("position:", reasons(check.check([o2], c, now=at(NOW))))
+        trimmed = check.check([o2], c, now=at(NOW))
+        self.assertEqual(verdicts(trimmed), ["PASS"], trimmed["results"][0])
+        self.assertIn("trimmed from", trimmed["results"][0]["trim"])
+        self.assertLessEqual(trimmed["results"][0]["value_usd"], cap + 0.005)
+        self.assertLess(float(trimmed["adjusted_orders"][0]["qty"]), over)
 
         tiny = math.floor((float(c["min_order_usd"]) / price / 2) * 1000000) / 1000000
         o3 = bracket("EXP", ("%.6f" % tiny).rstrip("0"), price, price - 1, price + 1)

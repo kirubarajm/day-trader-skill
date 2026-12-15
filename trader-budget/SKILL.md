@@ -74,6 +74,12 @@ If `trader/config.json` does not exist, copy `config.example.json` into
   `--passes N` is the pre-check count, and the screen wins when both are given. One pass with
   a 75% ceiling can use up to 75% even when `max_position_pct` is 30. `max_order_usd` and the
   loss limits still apply. trader-risk uses that same ceiling while the mode is on.
+- **position_cap_headroom_pct** (0.5; a missing key uses 0.5; 0 disables it). Percentage points,
+  not a fraction of the cap. When the position cap is what limits the size (`max_position_pct`,
+  or `max_single_position_pct` while split sizing is on), the shares are sized to
+  (cap - headroom)% of the same account total. A price that ticks up before the order is placed
+  then still fits the cap trader-risk enforces. It does not change `max_order_usd`, the cash
+  slice, or the percent the risk check blocks on.
 - **chase_recheck_pct** (0.5), **stale_signal_minutes** (15) and **max_chase_pct** (2.0). A
   missing key uses that default. 0 turns that one check off. When the live price is more than
   `chase_recheck_pct` above the planned entry, or the signal is older than
@@ -105,7 +111,7 @@ of four limits, in dollars:
 | limit | shares |
 | --- | --- |
 | max loss | `max_loss_per_trade_usd` / risk a share (entry minus stop) |
-| position cap | min(budget, live account) x `max_position_pct` / entry. With `split_sizing` true: the lesser of usable cash / N and the `max_single_position_pct` ceiling |
+| position cap | min(budget, live account) x (`max_position_pct` - `position_cap_headroom_pct`) / entry. With `split_sizing` true: the lesser of usable cash / N and the (`max_single_position_pct` - headroom) ceiling. Headroom 0 uses the full percent |
 | max order | `max_order_usd` / entry |
 | cash | (budget minus the cash buffer) / entry, never more than the cash in `trader/portfolio.json` |
 

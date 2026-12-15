@@ -199,8 +199,10 @@ that draft orders to Needs approval too.
 
 ## Steps: while it is open, and out by the close
 
-- trader-alerts watches the stop, the target and the flat-by time
-  (`alerts.py add --from-plan`). The bracket's own orders do the stopping.
+- trader-alerts watches the stop, the target and the flat-by time.
+  After each fill, register that symbol, not whatever `trader/plan.json` says
+  now: `alerts.py add --from-plan --symbol TSLA`, then `alerts.py check`.
+  The bracket's own orders do the stopping.
 - When the stop-loss or the take-profit fills, record it:
   `ticket.py fill --symbol TSLA --side sell --qty 8 --price 358.32`.
   That writes the sell to `trader/state/broker.json` and updates
@@ -213,7 +215,12 @@ that draft orders to Needs approval too.
   stop filled, or the snapshot lists positions and this symbol is not among
   them), `trader/plans/SYMBOL.json` is marked closed and any open flatten
   ticket for that symbol in `trader/orders.json` is marked void, so it cannot
-  be sent later. trader-risk counts a filled record toward today's entries and
+  be sent later. An entry that trader-risk blocks is marked `blocked` on that
+  ticket (reason and time) and the plan is `blocked`, not `live`. `show` and
+  `approve` refuse a void, closed, or blocked ticket, even if a later risk
+  file would pass it. A trim at the position cap is printed on the ticket as
+  `trimmed from X to Y because ...`; the quantity on the ticket is the trimmed
+  one, and it still needs a passing check and a yes. trader-risk counts a filled record toward today's entries and
   realized loss.
 - By `flat_by` (15:55 New York), anything still open gets closed:
   1. Ask Alpaca how many shares are held: `get_open_position` (read only).

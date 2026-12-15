@@ -67,7 +67,7 @@ batch that is fine order by order but breaks a limit together is caught.
 | short | a sell of more than you hold (`allow_short` false) |
 | blocked | (entries) the ticker is on the `blocked` list |
 | size | (entries) under `min_order_usd` or over `max_order_usd` |
-| position | (entries) the stock would be over `max_position_pct` of the account. With `split_sizing` true the cap is `max_single_position_pct` (a missing key uses `max_position_pct`), the same ceiling trader-budget sizes against |
+| position | (entries) the stock would be over `max_position_pct` of the account. With `split_sizing` true the cap is `max_single_position_pct` (a missing key uses `max_position_pct`), the same ceiling trader-budget sizes against. If this is the only failing rule and the quantity can shrink (a fraction, or whole shares by at least 1 and still above 0), `check.py` trims it to the largest size that fits, recomputes the dollars and the max loss, and runs every check again. The ticket records `trimmed from X to Y because ...`. Any other failing rule still blocks. The quantity is never raised |
 | cash | (entries) the buy would leave less than the cash buffer, or need margin |
 | stop | (entries) no stop while `require_stop` is true (a bracket `stop_loss_stop_price`, or the order's plan stop); a stop on the wrong side of the entry; a fresh price at or below the plan stop for a long, or at or above it for a short |
 | loss | (entries) qty x (entry minus stop) over `max_loss_per_trade_usd` |
@@ -120,13 +120,19 @@ not at the broker, a price too old to use, an early close today.
 2. Run `check.py`. Exit code 0 means every order passed, 1 means at least one
    was blocked.
 3. Tell the user the result in plain words, order by order: the max loss at
-   the stop, reward:risk, and how much of today's limits it uses. For a
-   BLOCK, give the reason and the fix (fewer shares, a closer stop from
-   trader-exit, wait for the window, or skip the trade). Never change a
-   limit yourself.
+   the stop, reward:risk, and how much of today's limits it uses. If the only
+   failure was the position cap and the quantity could shrink, the check has
+   already trimmed it and written `trimmed from X to Y because ...` on the
+   ticket: say that, and the new size. For any other BLOCK, give the reason
+   and the fix (a closer stop from trader-exit, wait for the window, or skip
+   the trade). The blocked entry's proposed ticket in `trader/orders.json` is
+   marked `blocked` with the reason and the time, and the plan is `blocked`,
+   not `live`. That ticket cannot be sent later. Do not edit a limit yourself
+   to force a pass.
 4. If the order changes in any way, run the check again. trader-broker matches
    each order to its verdict by fingerprint, so an edited order is not ready
    until it passes again, and a verdict from yesterday does not count today.
+   A ticket already marked blocked or closed stays unsendable.
 
 ## Example: the reel
 

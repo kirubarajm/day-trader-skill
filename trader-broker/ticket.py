@@ -453,8 +453,12 @@ def risk_verdict(risk, fp, today):
 
 def status_of(order, risk, state, today):
     """(ready, label, risk_result)"""
-    if str(order.get("status") or "").lower() in ("void", "closed"):
-        why = order.get("void_reason") or "the position is gone"
+    st = str(order.get("status") or "").lower()
+    if st == "blocked":
+        why = order.get("blocked_reason") or order.get("void_reason") or "trader-risk blocked this entry"
+        return False, "BLOCKED: this ticket is closed (%s) and must not be sent" % why, None
+    if st in ("void", "closed"):
+        why = order.get("void_reason") or order.get("blocked_reason") or "the position is gone"
         return False, "VOID: this ticket is closed (%s) and must not be sent" % why, None
     fp = fingerprint(order)
     rv, why = risk_verdict(risk, fp, today)
@@ -491,6 +495,8 @@ def render(order, idx, total, cfg, risk, state, today):
         lines.append("  " + part)
     if order.get("why"):
         lines.append("  why: " + order["why"])
+    if order.get("trim"):
+        lines.append("  " + order["trim"])
     lines.append("  " + label)
     for w in (rv or {}).get("warnings", []):
         lines.append("  note: " + w)

@@ -28,7 +28,7 @@ user what happened and when it is time to be flat.
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/alerts.py" clock                          # NYSE open or closed, next open
-python3 "${CLAUDE_SKILL_DIR}/alerts.py" add --from-plan                # stop, target, flat by close from trader/plan.json
+python3 "${CLAUDE_SKILL_DIR}/alerts.py" add --from-plan --symbol SYM # stop, target, flat by close for the fill
 python3 "${CLAUDE_SKILL_DIR}/alerts.py" add --opening-bell
 python3 "${CLAUDE_SKILL_DIR}/alerts.py" add --symbol TSLA --stop 358.32
 python3 "${CLAUDE_SKILL_DIR}/alerts.py" add --symbol TSLA --target 370.04
@@ -48,7 +48,8 @@ reads saved quote files instead of the network.
 
 | file | what |
 | --- | --- |
-| `trader/plan.json` | the latest trade from trader-exit, for `add --from-plan`. An open position uses `trader/plans/SYMBOL.json` for the symbol that filled. A stale plan is not reported as a live holding |
+| `trader/plan.json` | the latest trade from trader-exit. `add --from-plan` without `--symbol` reads this file only when one open position has a plan. A stale or blocked plan is not a live holding |
+| `trader/plans/SYMBOL.json` | the plan for one filled symbol. `add --from-plan --symbol SYM` reads this file first, so a newer or stale `plan.json` for a different ticker is ignored |
 | `trader/alerts.json` | the rules (`alerts.example.json` in this folder) |
 | `trader/state/alerts.json` | which rules rang and when, so each rings once |
 | `trader/prices.json` | the latest quotes, merged in, for trader-budget and trader-risk |
@@ -105,11 +106,25 @@ holiday list is unknown.
 
 1. Right after trader-exit writes the plan, run `add --from-plan`. Confirm
    the three alerts back to the user: the stop, the target and the flat-by time.
-2. Run `check` while the trade is open: every few minutes from a Claude
+2. After each fill, register that symbol again and then check. `plan.json` is
+   only the latest plan and can be a stale plan for a different ticker, so
+   pass the symbol that filled. Its file is `trader/plans/SYM.json`:
+
+   ```bash
+   python3 "${CLAUDE_SKILL_DIR}/alerts.py" add --from-plan --symbol CCEP
+   python3 "${CLAUDE_SKILL_DIR}/alerts.py" add --from-plan --symbol CHTR
+   python3 "${CLAUDE_SKILL_DIR}/alerts.py" check
+   ```
+
+   Each `--symbol` writes that plan's stop, target and flat-by rules
+   (`ccep-plan-stop`, `ccep-plan-target`, `ccep-flat-by`, and the same for
+   CHTR). A stale WELL plan in `trader/plan.json` is not registered.
+   Confirm the three alerts for the symbol that filled.
+3. Run `check` while the trade is open: every few minutes from a Claude
    scheduled task or `/loop`. Each run fetches only the tickers in today's
    rules and rings each alert once. A check reads the latest delayed quote;
    it is not a live feed, and a price can pass a level between two checks.
-3. Tell the user what rang in one line each. A stop or target alert means the
+4. Tell the user what rang in one line each. A stop or target alert means the
    bracket order has probably filled: check `get_open_position` and record the
    fill with trader-broker. "Flat by close" means close anything still open:
    trader-broker `flatten`, then trader-risk, then the user's yes. Never act

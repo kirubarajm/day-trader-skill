@@ -20,7 +20,8 @@ PRICES = {"AAPL": 341.27, "AXP": 309.84, "GOOGL": 353.78, "KO": 90.11, "BAC": 53
 # the contract's v2 config, key for key
 CONTRACT_CFG = {
     "budget": 5000, "cash_buffer_pct": 10, "max_position_pct": 75,
-    "split_sizing": False, "max_single_position_pct": 75, "max_order_usd": 4000, "min_order_usd": 5,
+    "split_sizing": False, "max_single_position_pct": 75, "position_cap_headroom_pct": 0.5,
+    "max_order_usd": 4000, "min_order_usd": 5,
     "max_loss_per_trade_usd": 50, "max_daily_loss_usd": 150, "max_trades_per_day": 3, "max_orders_per_day": 10,
     "min_reward_risk": 1.0, "chase_recheck_pct": 0.5, "stale_signal_minutes": 15,
     "max_chase_pct": 2.0, "require_stop": True,
@@ -516,7 +517,7 @@ class LiveAccountCap(unittest.TestCase):
         check = load("trader-risk", "check")
         now = check.parse_now(NOW)
         for pct in (75, 30):
-            c = cfg(budget=99.28, fractional=True, max_position_pct=pct)
+            c = cfg(budget=99.28, fractional=True, max_position_pct=pct, position_cap_headroom_pct=0)
             p = self._plan()
             bare = size.size_trade(p, c, today=TODAY)
             live = size.size_trade(p, c, account_value=98.44, today=TODAY)
@@ -529,8 +530,13 @@ class LiveAccountCap(unittest.TestCase):
             passed = check.check([size.bracket_order(live)], c, portfolio=portfolio, now=now)
             self.assertEqual(passed["results"][0]["verdict"], "PASS", passed["results"][0]["reasons"])
             self.assertNotIn("position:", " ".join(passed["results"][0]["reasons"]))
-            blocked = check.check([size.bracket_order(bare)], c, portfolio=portfolio, now=now)
-            self.assertIn("position:", " ".join(blocked["results"][0]["reasons"]))
+            trimmed = check.check([size.bracket_order(bare)], c, portfolio=portfolio, now=now)
+            self.assertEqual(trimmed["results"][0]["verdict"], "PASS", trimmed["results"][0])
+            self.assertIn("trimmed from", trimmed["results"][0]["trim"])
+            self.assertNotIn("position:", " ".join(trimmed["results"][0]["reasons"]))
+            # value_usd is the order in cents. The cap allows half a cent more,
+            # and that half cent can round the reported dollars up by one cent.
+            self.assertLessEqual(trimmed["results"][0]["value_usd"], round(limit + 0.005, 2) + 1e-9)
 
     def test_shares_already_held_count_toward_the_same_cap(self):
         check = load("trader-risk", "check")
@@ -580,6 +586,7 @@ class SplitSizing(unittest.TestCase):
     def rules(self, **over):
         c = cfg(budget=10000, cash_buffer_pct=10, max_position_pct=30,
                 split_sizing=True, max_single_position_pct=75,
+                position_cap_headroom_pct=0,
                 max_order_usd=100000, min_order_usd=5,
                 max_loss_per_trade_usd=100000, max_daily_loss_usd=100000,
                 max_trades_per_day=3, min_reward_risk=1.0, fractional=False)
@@ -645,15 +652,21 @@ class SplitSizing(unittest.TestCase):
                 self.assertNotIn("position:", " ".join(r["reasons"]))
             self.assertGreaterEqual(res["cash_after"], c["budget"] * c["cash_buffer_pct"] / 100.0 - 0.02)
 
-        # The ceiling is the risk cap too. One share past it is blocked, and
-        # the same 75-share order is blocked while split sizing is off.
+        # One share past the ceiling is not sent at that size: the only failure
+        # is the position cap, so the final check trims it back to 75. With
+        # split sizing off the cap is 30%, and the same 75-share order is
+        # trimmed to 30 rather than allowed through.
         over = size.bracket_order(size.size_trade(self.trade(), c, passes=1, today=TODAY))
         over["qty"] = "76"
-        blocked = check.check([over], c, now=now)
-        self.assertIn("position:", " ".join(blocked["results"][0]["reasons"]))
+        trimmed = check.check([over], c, now=now)
+        self.assertEqual(trimmed["results"][0]["verdict"], "PASS", trimmed["results"][0])
+        self.assertIn("trimmed from 76 to 75", trimmed["results"][0]["trim"])
+        self.assertEqual(trimmed["adjusted_orders"][0]["qty"], "75")
+        self.assertEqual(over["qty"], "76")
         at_ceiling = size.bracket_order(size.size_trade(self.trade(), c, passes=1, today=TODAY))
         off = check.check([at_ceiling], self.rules(split_sizing=False), now=now)
-        self.assertIn("position:", " ".join(off["results"][0]["reasons"]))
+        self.assertEqual(off["results"][0]["verdict"], "PASS", off["results"][0])
+        self.assertIn("trimmed from 75 to 30", off["results"][0]["trim"])
         self.assertEqual(check.position_limit_pct(c), 75)
         self.assertEqual(check.position_limit_pct(self.rules(split_sizing=False)), 30)
         self.assertEqual(check.position_limit_pct({"budget": 10000, "max_position_pct": 30}), 30)
@@ -725,8 +738,10 @@ class SplitSizing(unittest.TestCase):
 
         bare = size.size_trade(p, c, passes=1, today=TODAY)
         self.assertGreater(bare["cost"], 98.44 * 0.75 + 0.005)
-        blocked = check.check([size.bracket_order(bare)], c, portfolio=portfolio, now=now)
-        self.assertIn("position:", " ".join(blocked["results"][0]["reasons"]))
+        trimmed = check.check([size.bracket_order(bare)], c, portfolio=portfolio, now=now)
+        self.assertEqual(trimmed["results"][0]["verdict"], "PASS", trimmed["results"][0])
+        self.assertIn("trimmed from", trimmed["results"][0]["trim"])
+        self.assertLessEqual(trimmed["results"][0]["value_usd"], 98.44 * 0.75 + 0.005)
 
         held = size.size_trade(p, c, account_value=98.44, cash=88.44, held_value=10.0, passes=1, today=TODAY)
         self.assertLessEqual(held["cost"] + 10.0, 98.44 * 0.75 + 0.005)

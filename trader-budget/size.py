@@ -36,6 +36,12 @@ counts as false). The share count is the floor of the smallest of:
                    missing key uses max_position_pct). One survivor can use
                    that whole ceiling. trader-risk applies the same ceiling,
                    so a trade sized at it still passes.
+                   position_cap_headroom_pct (default 0.5, percentage points;
+                   0 disables) is subtracted from that percent when the
+                   position cap is what limits the size, so the order is
+                   sized to (cap - headroom)%. A small move before the order
+                   is placed then stays under the cap trader-risk enforces.
+                   It does not shrink max_order_usd or the cash slice.
     max order      max_order_usd / entry
     cash           (budget minus the cash buffer) / entry
                    (and no more than the cash in trader/portfolio.json, if you have one)
@@ -109,6 +115,7 @@ DEFAULTS = {
     "max_position_pct": 75,
     "split_sizing": False,
     "max_single_position_pct": None,
+    "position_cap_headroom_pct": 0.5,
     "max_order_usd": 4000,
     "min_order_usd": 5,
     "max_loss_per_trade_usd": 50,
@@ -408,6 +415,38 @@ def money(x):
     if abs(x - round(x)) < 0.005:
         return "$" + "{:,.0f}".format(round(x))
     return "$" + "{:,.2f}".format(x)
+
+
+def _pct_num(x):
+    """75 -> "75", 74.5 -> "74.5", 0.5 -> "0.5"."""
+    x = float(x)
+    if abs(x - round(x)) < 1e-9:
+        return str(int(round(x)))
+    return ("%.4f" % x).rstrip("0").rstrip(".")
+
+
+def cap_words(cap_pct, size_pct, headroom):
+    """The percent the position cap was sized at.
+
+    Headroom is percentage points under the risk cap. 0 leaves the words as
+    the cap itself, so a disabled headroom reads the same as before."""
+    cap_pct = float(cap_pct or 0)
+    if headroom and headroom > 0 and size_pct is not None and abs(float(size_pct) - cap_pct) > 1e-9:
+        return "%s%% (%s%% cap minus %s headroom)" % (_pct_num(size_pct), _pct_num(cap_pct), _pct_num(headroom))
+    return "%s%%" % _pct_num(cap_pct)
+
+
+def sizing_cap_pct(cap_pct, headroom):
+    """Percent used to size a position-cap ceiling. The risk cap is unchanged.
+
+    headroom is percentage points. 0, or a negative number, disables it.
+    The result is never negative. None cap stays None."""
+    if cap_pct is None:
+        return None
+    cap_pct = float(cap_pct)
+    if not headroom or headroom <= 0:
+        return cap_pct
+    return max(0.0, cap_pct - float(headroom))
 
 
 # ---------------------------------------------------------------- plan mode (the default)
@@ -990,10 +1029,19 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
             cap_pct = _f(c.get("max_position_pct"))
     else:
         cap_pct = _f(c.get("max_position_pct"))
+    headroom = _f(c.get("position_cap_headroom_pct"))
+    if headroom is None:
+        headroom = 0.5
+    if headroom < 0:
+        headroom = 0.0
+    # The risk check still uses cap_pct. Sizing aims this many points under it
+    # so a tick before the order is placed does not cross the cap. 0 disables.
+    # Only this percent moves. max_order_usd and the cash slice do not.
+    size_pct = sizing_cap_pct(cap_pct, headroom) if cap_pct else None
     if cap_pct or n_split:
         ceiling = None
         if cap_pct:
-            raw = cap_basis * float(cap_pct) / 100.0
+            raw = cap_basis * float(size_pct) / 100.0
             # Floor to the cent when the live account is under the budget. Rounding
             # up can put the order a fraction of a cent over the line risk draws
             # (it blocks only above the cap plus half a cent).
@@ -1007,22 +1055,24 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
             cap = slot if ceiling is None else min(ceiling, slot)
             of = ("%s live account" % money(cap_basis)) if cap_from_account else money(cap_basis)
             ceil_txt = money(ceiling) if ceiling is not None else "none"
+            words = cap_words(cap_pct, size_pct, headroom)
             if held > 0:
-                how = "usable %s / %d = %s, ceiling %s%% of %s minus %s held (%s), so %s / %s" % (
-                    money(available), n_split, money(slot), _num(cap_pct or 0), of, money(held),
+                how = "usable %s / %d = %s, ceiling %s of %s minus %s held (%s), so %s / %s" % (
+                    money(available), n_split, money(slot), words, of, money(held),
                     ceil_txt, money(cap), _price(ref))
             else:
-                how = "usable %s / %d = %s, ceiling %s%% of %s = %s, so %s / %s" % (
-                    money(available), n_split, money(slot), _num(cap_pct or 0), of, ceil_txt,
+                how = "usable %s / %d = %s, ceiling %s of %s = %s, so %s / %s" % (
+                    money(available), n_split, money(slot), words, of, ceil_txt,
                     money(cap), _price(ref))
         else:
             cap = ceiling
             of = ("%s live account" % money(cap_basis)) if cap_from_account else money(cap_basis)
+            words = cap_words(cap_pct, size_pct, headroom)
             if held > 0:
-                how = "%s%% of %s minus %s already held = %s / %s" % (
-                    _num(cap_pct), of, money(held), money(cap), _price(ref))
+                how = "%s of %s minus %s already held = %s / %s" % (
+                    words, of, money(held), money(cap), _price(ref))
             else:
-                how = "%s%% of %s = %s / %s" % (_num(cap_pct), of, money(cap), _price(ref))
+                how = "%s of %s = %s / %s" % (words, of, money(cap), _price(ref))
         limits.append({"name": "position cap", "usd": cap, "per": ref, "shares": shares_for(cap, ref, fractional),
                        "how": how})
     max_order = _f(c.get("max_order_usd"))
@@ -1078,6 +1128,8 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
         "account_value": None if account_value is None else round(float(account_value), 2),
         "split_sizing": bool(n_split), "split_n": n_split,
         "position_cap_pct": float(cap_pct) if cap_pct else None,
+        "position_cap_headroom_pct": float(headroom),
+        "position_cap_size_pct": None if size_pct is None else float(size_pct),
         "cash_buffer_pct": buf_pct, "cash_buffer": cash_buffer, "cash_available": available,
         "max_loss_per_trade_usd": max_loss, "limits": limits, "qty": qty, "bound_by": bound[0],
         "cost": cost, "max_loss": loss, "flat_by": plan.get("flat_by") or c.get("flat_by"),

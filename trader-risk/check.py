@@ -38,7 +38,12 @@ What blocks an entry (on top):
                 (the single-trade ceiling; a missing key uses max_position_pct),
                 the same ceiling trader-budget sizes against, so a trade sized
                 at that ceiling passes. max_order_usd and the loss limits are
-                unchanged.
+                unchanged. When this is the only failing rule and the quantity
+                can be reduced (a fraction, or whole shares by at least 1 and
+                still above 0), the quantity is trimmed down to the largest
+                that fits and every check is run again. Any other failing rule
+                still blocks, and the quantity is never raised. A blocked entry
+                closes that symbol's proposed ticket so it cannot be sent later.
   cash          the buy would dip into your cash buffer, or need margin
   duplicate     the same symbol and side twice in this batch, or already
                 placed today (trader/state/broker.json)
@@ -70,9 +75,11 @@ so trader-broker only shows an order as ready if THIS exact order passed today.
 """
 
 import argparse
+import copy
 import datetime
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -433,7 +440,161 @@ def position_limit_pct(cfg):
     return float(ceiling)
 
 
-def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=None, price_times=None):
+def _qty_str(q):
+    """Share count as a string: "8", "0.285416". At most 6 decimal places."""
+    q = float(q)
+    if abs(q - round(q)) < 1e-9:
+        return str(int(round(q)))
+    micro = int(math.floor(q * 1000000 + 0.5 + 1e-9))
+    whole, frac = divmod(micro, 1000000)
+    digits = ("%06d" % frac).rstrip("0")
+    if not digits:
+        return str(whole)
+    return "%d.%s" % (whole, digits)
+
+
+def _locked_ticket(order):
+    """A ticket already closed, blocked, void or filled is not resized or reopened."""
+    return str((order or {}).get("status") or "").lower() in ("void", "closed", "blocked", "filled")
+
+
+def _fits_position_cap(held_value, qty, ref, limit):
+    """Same line the position check draws: over limit plus half a cent blocks."""
+    return not (float(held_value or 0) + float(qty) * float(ref) > float(limit) + CENT)
+
+
+def fit_qty(current, ref, held_value, limit):
+    """Largest share count that still passes the position cap, or None.
+
+    The cap check blocks when held plus the order is over limit plus half a
+    cent. A fractional quantity can be cut to 6 decimal places. Whole shares
+    are cut by at least one and must stay at least 1. The result is never
+    above current: a trim only shrinks the order. The quantity is the one
+    the order string will carry, so a float that looks under the line but
+    rounds back over it is stepped down until the check itself passes."""
+    if current is None or ref is None:
+        return None
+    current, ref = float(current), float(ref)
+    if current <= 0 or ref <= 0 or limit is None:
+        return None
+    room = float(limit) + CENT - float(held_value or 0)
+    if room <= 0:
+        return None
+    fractional = abs(current - round(current)) > 1e-9
+    if fractional:
+        micro = int(math.floor(room / ref * 1000000 + 1e-6))
+        cur_micro = int(math.floor(current * 1000000 + 1e-6))
+        if micro >= cur_micro:
+            micro = cur_micro - 1
+        while micro > 0:
+            q = float(_qty_str(micro / 1000000.0))
+            if _fits_position_cap(held_value, q, ref, limit) and q < current - 1e-12:
+                return q
+            micro -= 1
+        return None
+    n = int(math.floor(room / ref + 1e-9))
+    if not _fits_position_cap(held_value, n, ref, limit):
+        n -= 1
+    current_n = int(round(current))
+    if n >= current_n:
+        n = current_n - 1
+    if n < 1 or current_n - n < 1:
+        return None
+    if not _fits_position_cap(held_value, n, ref, limit):
+        return None
+    return n
+
+
+def _write_json(path, data):
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2)
+        fh.write("\n")
+    os.replace(tmp, path)
+
+
+def _order_file_status(order, doc):
+    return str(order.get("status") or (doc or {}).get("status") or "proposed").lower()
+
+
+def close_blocked_entries(doc, results, when):
+    """Mark each blocked entry's proposed ticket closed. Returns [(symbol, reason), ...].
+
+    A ticket already void, closed, blocked or filled is left as it is, so a
+    later check cannot reopen it. Exits are not closed here: getting out stays
+    possible. The file status becomes "blocked" once every order is terminal
+    and at least one was blocked by this call."""
+    if isinstance(doc, dict):
+        orders = doc.get("orders")
+    elif isinstance(doc, list):
+        orders = doc
+        doc = None
+    else:
+        return []
+    if not isinstance(orders, list):
+        return []
+    by_index = {r.get("index"): r for r in results or []}
+    closed = []
+    for i, order in enumerate(orders, 1):
+        if not isinstance(order, dict):
+            continue
+        row = by_index.get(i)
+        if not row or row.get("verdict") != "BLOCK" or row.get("kind") != "entry":
+            continue
+        if _order_file_status(order, doc) not in ("proposed", "open", ""):
+            continue
+        reason = "; ".join(row.get("reasons") or []) or "trader-risk blocked this entry"
+        order["status"] = "blocked"
+        order["blocked_reason"] = reason
+        order["blocked_at"] = when
+        closed.append((str(row.get("symbol") or order.get("symbol") or "").upper(), reason))
+    if isinstance(doc, dict) and orders and closed:
+        terminal = ("void", "closed", "filled", "blocked")
+        if all(str(o.get("status") or "").lower() in terminal for o in orders if isinstance(o, dict)):
+            doc["status"] = "blocked"
+    return closed
+
+
+def mark_plans_blocked(plan_path, closed, when):
+    """Set each blocked symbol's plan to status "blocked", not "live".
+
+    A plan that is already closed (the position is done) is left closed.
+    A missing file is left alone. Both trader/plans/SYMBOL.json and
+    trader/plan.json are updated when they are that symbol."""
+    if not plan_path or not closed:
+        return
+    folder = os.path.join(os.path.dirname(plan_path) or ".", "plans")
+    for symbol, reason in closed:
+        symbol = str(symbol or "").upper()
+        if not symbol:
+            continue
+        seen = set()
+        for path in (os.path.join(folder, symbol + ".json"), plan_path):
+            if not path or path in seen or not os.path.isfile(path):
+                continue
+            seen.add(path)
+            try:
+                doc = read_json(path, "plan", required=False)
+            except RiskError:
+                continue
+            if not isinstance(doc, dict):
+                continue
+            if str(doc.get("symbol") or "").upper() != symbol:
+                continue
+            if str(doc.get("status") or "").lower() == "closed":
+                continue
+            doc["status"] = "blocked"
+            doc["blocked_reason"] = reason
+            doc["blocked_at"] = when
+            doc.pop("stale_reason", None)
+            _write_json(path, doc)
+
+
+def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=None, price_times=None,
+          _no_trim=False):
     """Pure function. Returns {"results": [...], "pass": n, "block": n, "warnings": [...]}.
 
     now          naive UTC (default: the real clock); its New York date is "today"
@@ -478,6 +639,7 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
     pdt_n, pdt_list = day_trades(state, today) if c.get("pdt_guard") else (0, [])
     seen = set()
     results = []
+    proposals = []
     batch_entries, batch_loss = 0, 0.0
     if not c.get("paper", True):
         top_warn.append("LIVE account (\"paper\": false): these orders use real money")
@@ -503,6 +665,7 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
         tif = str(o.get("time_in_force", "day")).strip().lower()
         qty, notional = o.get("qty"), o.get("notional")
         plan = o.get("plan") if isinstance(o.get("plan"), dict) else {}
+        pos_limit = None
         oc = str(o.get("order_class") or "").strip().lower()
         legs = o.get("take_profit_limit_price") is not None or o.get("stop_loss_stop_price") is not None
         bracket = oc == "bracket" or (not oc and legs)
@@ -636,6 +799,7 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
             pos_after = held_value + value
             cap_pct = position_limit_pct(c)
             limit = total * cap_pct / 100.0
+            pos_limit = limit
             if total > 0 and pos_after > limit + CENT:
                 later.append("position: %s would be %s, %.1f%% of the %s account, over your %s%% cap"
                              % (sym, money(pos_after), 100.0 * pos_after / total, money(total),
@@ -755,6 +919,22 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
             warns.extend("exit, not blocked: " + x for x in later)
 
         verdict = "BLOCK" if reasons else "PASS"
+        if (not _no_trim and verdict == "BLOCK" and kind == "entry" and reasons
+                and all(str(x).startswith("position:") for x in reasons)
+                and not _locked_ticket(o) and q and ref and pos_limit is not None):
+            new_q = fit_qty(q, ref, held_value, pos_limit)
+            if new_q is not None:
+                old_txt = o.get("qty")
+                old_txt = old_txt if isinstance(old_txt, str) else str(old_txt)
+                new_txt = _qty_str(new_q)
+                new_n, old_n = _f(new_txt), _f(old_txt)
+                if new_n is not None and old_n is not None and new_n < old_n - 1e-12:
+                    because = reasons[0].split(":", 1)[-1].strip()
+                    proposals.append({
+                        "index": i,
+                        "qty": new_txt,
+                        "note": "trimmed from %s to %s because %s" % (old_txt, new_txt, because),
+                    })
         if verdict == "PASS":
             if kind == "entry" and side in ("buy", "sell"):
                 batch_entries += 1
@@ -785,7 +965,7 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
             "reasons": reasons, "warnings": warns, "info": info,
         })
 
-    return {
+    res = {
         "date": today,
         "now_new_york": now_et.strftime("%Y-%m-%d %H:%M"),
         "paper": bool(c.get("paper", True)),
@@ -797,6 +977,40 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
         "today": {"orders_placed": count_today, "entries_placed": len(entries_today),
                   "loss_at_risk": round(loss_today, 2), "day_trades_5d": pdt_n if c.get("pdt_guard") else None},
     }
+    if _no_trim or not proposals:
+        return res
+    # Shrink only the orders whose sole failure was the position cap, then
+    # run every check again. A trim that still fails is put back, so the
+    # recorded order is the one the verdict describes. Never trim upward.
+    working = [copy.deepcopy(o) for o in orders]
+    applied = {}
+    for p in proposals:
+        idx = p["index"] - 1
+        if not 0 <= idx < len(working) or not isinstance(working[idx], dict):
+            continue
+        working[idx]["qty"] = p["qty"]
+        working[idx]["trim"] = p["note"]
+        applied[idx] = p["note"]
+    if not applied:
+        return res
+    res2 = check(working, cfg, portfolio, prices, state, today, now, price_times, _no_trim=True)
+    revert = [i for i in list(applied) if res2["results"][i]["verdict"] != "PASS"]
+    if revert:
+        for i in revert:
+            working[i] = copy.deepcopy(orders[i])
+            applied.pop(i, None)
+        if not applied:
+            return res
+        res2 = check(working, cfg, portfolio, prices, state, today, now, price_times, _no_trim=True)
+    for i, note in applied.items():
+        res2["results"][i]["trim"] = note
+        plan = working[i].get("plan") if isinstance(working[i], dict) else None
+        ml = res2["results"][i].get("max_loss")
+        if isinstance(plan, dict) and ml is not None:
+            plan["max_loss"] = ml
+        working[i]["trim"] = note
+    res2["adjusted_orders"] = working
+    return res2
 
 
 def _pct(x):
@@ -820,6 +1034,8 @@ def report(res):
     for r in res["results"]:
         lines.append("%-5s #%d %s %s %s, %s" % (r["verdict"], r["index"], r["side"], r["symbol"], r["amount"],
                                                 r["kind"]))
+        if r.get("trim"):
+            lines.append("          " + r["trim"])
         for x in r.get("info", []):
             lines.append("          " + x)
         for x in r["reasons"]:
@@ -872,7 +1088,9 @@ def main(argv=None):
     ap.add_argument("--now", help="pretend it is this New York time, e.g. \"2026-10-19 10:15\"")
     ap.add_argument("--today", help="YYYY-MM-DD (default: today in New York)")
     ap.add_argument("--out", default="trader/state/risk.json", help="where the verdicts are recorded")
-    ap.add_argument("--no-write", action="store_true", help="do not record the verdicts")
+    ap.add_argument("--plan", default="trader/plan.json",
+                    help="plan marked blocked when an entry is blocked (also trader/plans/SYMBOL.json)")
+    ap.add_argument("--no-write", action="store_true", help="do not record the verdicts or change tickets")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     try:
@@ -889,9 +1107,27 @@ def main(argv=None):
         prices, times = load_prices(pdoc)
         state = read_json(a.state, "broker state", required=False)
         res = check(orders, cfg, portfolio, prices, state, a.today, now, times)
+        adjusted = res.pop("adjusted_orders", None)
         if pdoc.get("as_of"):
             res["prices_as_of"] = pdoc["as_of"]
+        when = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        closed = []
         if not a.no_write:
+            changed = False
+            if adjusted is not None:
+                if isinstance(doc, dict):
+                    doc["orders"] = adjusted
+                else:
+                    doc = adjusted
+                changed = True
+            closed = close_blocked_entries(doc, res.get("results") or [], when)
+            if closed:
+                changed = True
+                mark_plans_blocked(a.plan, closed, when)
+            if changed:
+                _write_json(a.orders, doc)
+            if closed:
+                res["closed"] = [{"symbol": sym, "reason": why} for sym, why in closed]
             d = os.path.dirname(a.out)
             if d:
                 os.makedirs(d, exist_ok=True)
@@ -907,7 +1143,15 @@ def main(argv=None):
     except RiskError as e:
         print("check.py: %s" % e, file=sys.stderr)
         return 1
-    print(json.dumps(res, indent=2) if a.json else report(res))
+    if a.json:
+        print(json.dumps(res, indent=2))
+    else:
+        text = report(res)
+        if closed:
+            text += "\n" + "\n".join(
+                "Closed %s: the ticket is blocked (%s) and will not be sent." % (sym, why)
+                for sym, why in closed)
+        print(text)
     return 1 if res["block"] else 0
 
 

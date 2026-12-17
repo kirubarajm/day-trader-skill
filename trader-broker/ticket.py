@@ -31,6 +31,7 @@ work around the one moment that matters, your yes:
     python3 ticket.py result --index 1 --status placed --broker-id 61e6...
     python3 ticket.py fill --symbol TSLA --side buy --qty 8 --price 364.20
     python3 ticket.py flatten --symbol TSLA --qty 8
+    python3 ticket.py tidy-plans                 # close earlier-day live plans with no shares
     python3 ticket.py log
 
 Everything is written to trader/state/broker.json (append only). Dates are
@@ -593,6 +594,77 @@ def apply_fill(portfolio_path, cfg, symbol, side, qty, price, date):
     return pf
 
 
+def _calendar_day(value):
+    """YYYY-MM-DD, or None. A datetime uses its date. A longer string uses the first ten characters."""
+    if isinstance(value, datetime.datetime):
+        return value.date()
+    if isinstance(value, datetime.date):
+        return value
+    text = str(value or "").strip()
+    if len(text) < 10 or text[4] != "-" or text[7] != "-":
+        return None
+    try:
+        return datetime.date(int(text[0:4]), int(text[5:7]), int(text[8:10]))
+    except ValueError:
+        return None
+
+
+def _ny_date_of_instant(text):
+    """An ISO timestamp as a New York date. Naive text is New York wall time, the same as --now.
+    A Z or numeric offset is converted to New York. None when it is not a timestamp."""
+    text = str(text or "").strip()
+    if not text:
+        return None
+    if len(text) == 10:
+        return _calendar_day(text)
+    try:
+        dt = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.date()
+    utc = (dt - dt.utcoffset()).replace(tzinfo=None)
+    return to_eastern(utc).date()
+
+
+def _mtime_ny_date(path):
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        stamp = os.path.getmtime(path)
+    except OSError:
+        return None
+    utc = datetime.datetime.fromtimestamp(stamp, datetime.timezone.utc).replace(tzinfo=None)
+    return to_eastern(utc).date()
+
+
+def plan_trading_day(plan, path=None):
+    """The New York trading day a plan belongs to.
+
+    trader-exit writes "date" as YYYY-MM-DD, the session the stop and target
+    were set for. That field is the trading day. If it is missing or not a
+    date, "created_at" (UTC, also written by trader-exit) is converted to a
+    New York date. The file's modification time is used only when neither
+    field is a date, and only when path is the file the plan was read from.
+    Returns a datetime.date, or None when the day cannot be determined.
+    Same rule as trader-alerts plan_trading_day.
+    """
+    if isinstance(plan, dict):
+        day = _calendar_day(plan.get("date"))
+        if day:
+            return day
+        if plan.get("created_at"):
+            day = _ny_date_of_instant(plan.get("created_at"))
+            if day:
+                return day
+    return _mtime_ny_date(path)
+
+
+def carried_warning(symbol, day):
+    return ("Warning: %s plan from %s is still live and the portfolio holds shares, "
+            "so the stop and target stay watched." % (str(symbol or "").upper(), day))
+
+
 def plans_dir(plan_path):
     return os.path.join(os.path.dirname(plan_path or "") or ".", "plans")
 
@@ -831,9 +903,11 @@ def sync_from_broker(portfolio_path, state_path, broker, cfg, now, today, plan_p
     Every filled buy and sell in the snapshot is logged once. A buy is logged
     with its planned max loss (shares x |sized entry - stop|) so trader-risk
     can count it. Cash and positions are replaced with the snapshot when it
-    carries them. A snapshot that lists positions and no longer holds a symbol
+    carries them.     A snapshot that lists positions and no longer holds a symbol
     closes that symbol's live plan and voids its flatten ticket.
-    Nothing here calls a broker."""
+    A live plan from an earlier New York day is closed too when this
+    portfolio does not hold the symbol, even if the snapshot has no
+    positions list. Nothing here calls a broker."""
     if not isinstance(broker, dict):
         raise TicketError("broker data must be a JSON object (a saved snapshot, not a live call)")
     previous = read_json(portfolio_path, "portfolio", required=False)
@@ -869,6 +943,7 @@ def sync_from_broker(portfolio_path, state_path, broker, cfg, now, today, plan_p
                 void_flatten_tickets(orders_path, fill["symbol"], "position closed")
         listed = "positions" in broker or "equity_positions" in broker
         close_gone_positions(plan_path, orders_path, pf, listed)
+        tidy_stale_live_plans(plan_path, pf, today)
     return pf
 
 
@@ -1007,7 +1082,7 @@ def void_flatten_tickets(orders_path, symbol, reason):
     return voided
 
 
-def _iter_plans(plan_path):
+def _iter_plan_files(plan_path):
     paths = []
     if plan_path and os.path.isfile(plan_path):
         paths.append(plan_path)
@@ -1026,7 +1101,12 @@ def _iter_plans(plan_path):
         except TicketError:
             continue
         if isinstance(doc, dict) and doc.get("symbol"):
-            yield doc
+            yield path, doc
+
+
+def _iter_plans(plan_path):
+    for path, doc in _iter_plan_files(plan_path):
+        yield doc
 
 
 def close_gone_positions(plan_path, orders_path, portfolio, snapshot_has_positions):
@@ -1062,6 +1142,46 @@ def close_gone_positions(plan_path, orders_path, portfolio, snapshot_has_positio
         file_status = str(order.get("status") or odoc.get("status") or "proposed").lower()
         if sym and sym not in held and file_status in ("proposed", "open", ""):
             void_flatten_tickets(orders_path, sym, "broker snapshot shows no position")
+
+
+def tidy_stale_live_plans(plan_path, portfolio, today):
+    """Close status "live" plans from an earlier New York day when no shares are held.
+
+    The trading day is plan_trading_day: the plan's "date", else "created_at"
+    in New York, else the file's modification time. A plan the portfolio still
+    holds (shares > 0) stays live, and a warning is printed, so an overnight
+    position keeps its stop and target. The closed file keeps
+    closed_reason "closed: plan from <date> still live, no position held".
+    Quote and the other read-only commands do not call this. Returns
+    (closed, kept), each a list of (symbol, YYYY-MM-DD), one row per file.
+    """
+    today = _calendar_day(today)
+    if today is None:
+        raise TicketError("tidy-plans needs a New York date like 2026-12-16")
+    if not isinstance(portfolio, dict):
+        portfolio = {}
+    closed, kept = [], []
+    warned = set()
+    for path, doc in _iter_plan_files(plan_path):
+        if str(doc.get("status") or "") != "live":
+            continue
+        day = plan_trading_day(doc, path)
+        if day is None or not (day < today):
+            continue
+        sym = str(doc.get("symbol") or "").upper()
+        if shares_held(portfolio, sym) > 1e-9:
+            if sym not in warned:
+                print(carried_warning(sym, day.isoformat()), file=sys.stderr)
+                warned.add(sym)
+            kept.append((sym, day.isoformat()))
+            continue
+        note = "closed: plan from %s still live, no position held" % day.isoformat()
+        doc["status"] = "closed"
+        doc["closed_reason"] = note
+        write_json(path, doc)
+        closed.append((sym, day.isoformat()))
+        print("Closed %s: %s" % (sym, note))
+    return closed, kept
 
 
 def plan_for_symbol(plan_path, symbol):
@@ -1326,6 +1446,21 @@ def cmd_flatten(a):
     return 0
 
 
+def cmd_tidy_plans(a):
+    """Close earlier-day live plans that the portfolio does not hold. No broker call."""
+    _now, today = _clock(a)
+    pf = read_json(a.portfolio, "portfolio", required=False) or {}
+    closed, kept = tidy_stale_live_plans(a.plan, pf, today)
+    if not closed and not kept:
+        print("No live plan from an earlier New York day.")
+    elif closed:
+        print("Closed %d plan file(s) from an earlier New York day." % len(closed))
+    if kept:
+        names = ", ".join(sorted(set(sym for sym, day in kept)))
+        print("Left open because the portfolio still holds shares: %s." % names)
+    return 0
+
+
 def cmd_log(a):
     state = load_state(a.state)
     now, today = _clock(a)
@@ -1404,6 +1539,11 @@ def main(argv=None):
     p.add_argument("--plan", default="trader/plan.json")
     p.add_argument("--config", default="trader/config.json")
     clock(p)
+    p = sub.add_parser("tidy-plans",
+                       help="close live plans from an earlier New York day when no shares are held")
+    p.add_argument("--plan", default="trader/plan.json")
+    p.add_argument("--portfolio", default="trader/portfolio.json")
+    clock(p)
     p = sub.add_parser("log", help="today's decisions")
     p.add_argument("--state", default="trader/state/broker.json")
     clock(p)
@@ -1414,7 +1554,8 @@ def main(argv=None):
         return 1
     try:
         return {"show": cmd_show, "approve": cmd_approve, "decline": cmd_decline, "result": cmd_result,
-                "fill": cmd_fill, "flatten": cmd_flatten, "log": cmd_log}[a.cmd](a)
+                "fill": cmd_fill, "flatten": cmd_flatten, "tidy-plans": cmd_tidy_plans,
+                "log": cmd_log}[a.cmd](a)
     except TicketError as e:
         print("ticket.py: %s" % e, file=sys.stderr)
         return 1

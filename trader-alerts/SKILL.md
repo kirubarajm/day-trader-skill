@@ -36,7 +36,7 @@ python3 "${CLAUDE_SKILL_DIR}/alerts.py" add --at 15:55 --label "flat by close" -
 python3 "${CLAUDE_SKILL_DIR}/alerts.py" add --symbol KO --pct 3
 python3 "${CLAUDE_SKILL_DIR}/alerts.py" check                          # exit 0 = something rang
 python3 "${CLAUDE_SKILL_DIR}/alerts.py" quote TSLA --write             # -> trader/prices.json
-python3 "${CLAUDE_SKILL_DIR}/alerts.py" quote --holdings --write       # portfolio + plan tickers
+python3 "${CLAUDE_SKILL_DIR}/alerts.py" quote --holdings --write       # portfolio + today's plan tickers
 python3 "${CLAUDE_SKILL_DIR}/alerts.py" list
 python3 "${CLAUDE_SKILL_DIR}/alerts.py" reset tsla-plan-stop
 ```
@@ -48,12 +48,12 @@ reads saved quote files instead of the network.
 
 | file | what |
 | --- | --- |
-| `trader/plan.json` | the latest trade from trader-exit. `add --from-plan` without `--symbol` reads this file only when one open position has a plan. A stale or blocked plan is not a live holding |
-| `trader/plans/SYMBOL.json` | the plan for one filled symbol. `add --from-plan --symbol SYM` reads this file first, so a newer or stale `plan.json` for a different ticker is ignored |
+| `trader/plan.json` | the latest trade from trader-exit. `add --from-plan` without `--symbol` reads this file only when one open position has a plan. A stale or blocked plan is not a live holding. A live, ordered, or legacy plan from an earlier New York day is not either, unless the portfolio still holds shares |
+| `trader/plans/SYMBOL.json` | the plan for one filled symbol. `add --from-plan --symbol SYM` reads this file first, so a newer or stale `plan.json` for a different ticker is ignored. The trading day is the plan's `date` (YYYY-MM-DD, as trader-exit writes it). `created_at` is used only when `date` is missing, and the file's modification time only when neither is a date |
 | `trader/alerts.json` | the rules (`alerts.example.json` in this folder) |
 | `trader/state/alerts.json` | which rules rang and when, so each rings once |
 | `trader/prices.json` | the latest quotes, merged in, for trader-budget and trader-risk |
-| `trader/portfolio.json` | the tickers held, for `quote --holdings` |
+| `trader/portfolio.json` | the tickers held, for `quote --holdings`. `quote` only reads plans. It does not mark an old live plan closed |
 
 ## Rule types
 
@@ -66,7 +66,12 @@ reads saved quote files instead of the network.
 | `opening_bell` | the NYSE is open | once per trading day |
 
 A rule with `"date"` is watched on that New York date only; `--from-plan`
-rules carry the plan's date, so yesterday's stop never rings today. A `time`
+rules carry the plan's date, so yesterday's stop never rings today. A plan
+from an earlier New York day is not an open position, so `quote --holdings`
+and `add --from-plan` skip it. If the portfolio still holds that symbol
+(shares greater than zero), the plan stays watched and the command prints a
+warning. Closing those files is `ticket.py tidy-plans` in trader-broker, not
+this command. `quote` does not write plans. A `time`
 rule with `"before_close": true` moves 3 hours earlier on a 1:00 p.m. early
 close, so "flat by close" at 15:55 rings at 12:55 on those days.
 

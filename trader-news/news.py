@@ -116,6 +116,112 @@ def to_eastern(utc):
     return utc.replace(tzinfo=None) + _dt.timedelta(hours=eastern_offset(utc))
 
 
+def _calendar_day(value):
+    """YYYY-MM-DD, or None. A datetime uses its date. A longer string uses the first ten characters."""
+    if isinstance(value, _dt.datetime):
+        return value.date()
+    if isinstance(value, _dt.date):
+        return value
+    text = str(value or "").strip()
+    if len(text) < 10 or text[4] != "-" or text[7] != "-":
+        return None
+    try:
+        return _dt.date(int(text[0:4]), int(text[5:7]), int(text[8:10]))
+    except ValueError:
+        return None
+
+
+def _ny_date_of_instant(text):
+    """An ISO timestamp as a New York date. Naive text is New York wall time.
+    A Z or numeric offset is converted to New York. None when it is not a timestamp."""
+    text = str(text or "").strip()
+    if not text:
+        return None
+    if len(text) == 10:
+        return _calendar_day(text)
+    try:
+        dt = _dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.date()
+    utc = (dt - dt.utcoffset()).replace(tzinfo=None)
+    return to_eastern(utc).date()
+
+
+def _mtime_ny_date(path):
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        stamp = os.path.getmtime(path)
+    except OSError:
+        return None
+    utc = _dt.datetime.fromtimestamp(stamp, _dt.timezone.utc).replace(tzinfo=None)
+    return to_eastern(utc).date()
+
+
+def plan_trading_day(plan, path=None):
+    """The New York trading day a plan belongs to.
+
+    trader-exit writes "date" as YYYY-MM-DD, the session the stop and target
+    were set for. That field is the trading day. If it is missing or not a
+    date, "created_at" (UTC, also written by trader-exit) is converted to a
+    New York date. The file's modification time is used only when neither
+    field is a date, and only when path is the file the plan was read from.
+    Same rule as trader-alerts plan_trading_day.
+    """
+    if isinstance(plan, dict):
+        day = _calendar_day(plan.get("date"))
+        if day:
+            return day
+        if plan.get("created_at"):
+            day = _ny_date_of_instant(plan.get("created_at"))
+            if day:
+                return day
+    return _mtime_ny_date(path)
+
+
+def _ny_today(today=None):
+    if today is None:
+        return to_eastern(_dt.datetime.now(_dt.timezone.utc)).date()
+    return _calendar_day(today)
+
+
+def _shares_of(portfolio, symbol):
+    if not isinstance(portfolio, dict):
+        return 0.0
+    symbol = str(symbol or "").upper()
+    total = 0.0
+    for p in portfolio.get("positions") or []:
+        if str(p.get("ticker") or p.get("symbol") or "").upper() != symbol:
+            continue
+        try:
+            n = float(p.get("shares", p.get("qty")) or 0)
+        except (TypeError, ValueError):
+            n = 0.0
+        total += n
+    return total
+
+
+def _earlier_open_plan(plan, today, path):
+    """A live or ordered plan whose trading day is before today."""
+    if not isinstance(plan, dict) or plan.get("status") not in ("live", "ordered"):
+        return False
+    day = plan_trading_day(plan, path)
+    today = _calendar_day(today)
+    if day is None or today is None:
+        return False
+    return day < today
+
+
+def _warn_carried(plan, path):
+    day = plan_trading_day(plan, path)
+    text = day.isoformat() if day else "an earlier day"
+    print("Warning: %s plan from %s is still live and the portfolio holds shares, "
+          "so the stop and target stay watched." % (str(plan.get("symbol") or "").upper(), text),
+          file=sys.stderr)
+
+
 # ---------------------------------------------------------------- inputs
 
 def load_json(path):
@@ -126,29 +232,52 @@ def load_json(path):
 
 
 def watch_from_files(portfolio="trader/portfolio.json", watchlist="trader/watchlist.json",
-                     plan="trader/plan.json"):
-    """{ticker: name or None}: the scanner's hits, the planned trade and your holdings."""
+                     plan="trader/plan.json", today=None):
+    """{ticker: name or None}: the scanner's hits, the planned trade and your holdings.
+
+    A live or ordered plan from an earlier New York day is not a holding unless
+    the portfolio still has shares. today is a New York date (default: today).
+    This does not write the plan."""
+    today = _ny_today(today)
     out = {}
+    warned = set()
     wl = load_json(watchlist) or {}
     for h in wl.get("hits", []):
         sym = h.get("symbol") or h.get("ticker")
         if sym:
             out[sym.upper()] = h.get("name")
+    pf = load_json(portfolio) or {}
+    if not isinstance(pf, dict):
+        pf = {}
+
+    def keep_open_plan(doc, path):
+        if _earlier_open_plan(doc, today, path):
+            sym = str(doc.get("symbol") or "").upper()
+            if _shares_of(pf, sym) <= 1e-9:
+                return False
+            if sym not in warned:
+                _warn_carried(doc, path)
+                warned.add(sym)
+        return True
+
     pl = load_json(plan) or {}
     if isinstance(pl, dict) and pl.get("symbol") and pl.get("status") != "stale":
-        out.setdefault(pl["symbol"].upper(), pl.get("name"))
+        if keep_open_plan(pl, plan):
+            out.setdefault(pl["symbol"].upper(), pl.get("name"))
     folder = os.path.join(os.path.dirname(plan) or ".", "plans") if plan else ""
     if folder and os.path.isdir(folder):
         for name in sorted(os.listdir(folder)):
             if not name.endswith(".json"):
                 continue
-            doc = load_json(os.path.join(folder, name)) or {}
+            path = os.path.join(folder, name)
+            doc = load_json(path) or {}
             if not isinstance(doc, dict) or not doc.get("symbol"):
                 continue
             if doc.get("status") not in ("live", "ordered"):
                 continue
+            if not keep_open_plan(doc, path):
+                continue
             out.setdefault(str(doc["symbol"]).upper(), doc.get("name"))
-    pf = load_json(portfolio) or {}
     for p in pf.get("positions", []):
         sym = p.get("ticker") or p.get("symbol")
         if sym:
@@ -509,18 +638,19 @@ def main(argv=None):
     ap.add_argument("--dry-run", action="store_true", help="do not update the state file")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
+    now = parse_time(args.now) if args.now else _dt.datetime.now(_dt.timezone.utc)
+    today = to_eastern(now).date()
 
     if args.tickers:
         watch = {t.upper(): None for t in args.tickers}
-        known = watch_from_files(args.portfolio, args.watchlist, args.plan)
+        known = watch_from_files(args.portfolio, args.watchlist, args.plan, today)
         watch.update({t: known[t] for t in watch if known.get(t)})
     else:
-        watch = watch_from_files(args.portfolio, args.watchlist, args.plan)
+        watch = watch_from_files(args.portfolio, args.watchlist, args.plan, today)
     if not watch:
         print("news: no tickers. Pass --tickers, or run /trader-scanner first (it writes "
               "trader/watchlist.json).", file=sys.stderr)
         return 2
-    now = parse_time(args.now) if args.now else _dt.datetime.now(_dt.timezone.utc)
     state = load_json(args.state) or {}
     errors = []
     ua = sec_user_agent(args.user_agent, args.config)

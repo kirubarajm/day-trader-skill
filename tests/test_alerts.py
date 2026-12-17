@@ -339,7 +339,7 @@ class Cli(unittest.TestCase):
 
     def test_the_reel_trade_from_the_plan(self):
         code, text, _ = run(["add", "--from-plan", "--plan", PLAN, "--rules", self.rules, "--state", self.state,
-                             "--config", os.path.join(self.d, "none")])
+                             "--config", os.path.join(self.d, "none"), "--now", "2026-10-19 10:15"])
         self.assertEqual(code, 0)
         self.assertIn("Added tsla-flat-by", text)
         self.assertEqual(run(["add", "--rules", self.rules, "--opening-bell"])[0], 0)
@@ -366,7 +366,8 @@ class Cli(unittest.TestCase):
         self.assertIn("Nothing hit. 1 rule(s) watched today.", text)
 
         # a new plan replaces the plan rules and re-arms them
-        code, text, _ = run(["add", "--from-plan", "--plan", PLAN, "--rules", self.rules, "--state", self.state])
+        code, text, _ = run(["add", "--from-plan", "--plan", PLAN, "--rules", self.rules, "--state", self.state,
+                             "--now", "2026-10-19 10:15"])
         with open(self.rules) as fh:
             ids = [r["id"] for r in json.load(fh)["rules"]]
         self.assertEqual(sorted(ids), ["opening-bell", "tsla-flat-by", "tsla-plan-stop", "tsla-plan-target"])
@@ -434,7 +435,8 @@ class Cli(unittest.TestCase):
         pf = os.path.join(self.d, "portfolio.json")
         with open(pf, "w") as fh:
             json.dump({"cash": 0, "positions": [{"ticker": "KO", "shares": 1}]}, fh)
-        code, text, _ = run(["quote", "--holdings", "--portfolio", pf, "--plan", PLAN, "--offline", QDIR, "--json"])
+        code, text, _ = run(["quote", "--holdings", "--portfolio", pf, "--plan", PLAN, "--offline", QDIR,
+                             "--now", "2026-10-19 10:15", "--json"])
         self.assertEqual(code, 0)
         self.assertEqual(sorted(json.loads(text)["quotes"]), ["KO", "TSLA"])
 

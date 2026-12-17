@@ -34,7 +34,7 @@ python3 "${CLAUDE_SKILL_DIR}/news.py" --no-sec --json
 | file / feed | what |
 | --- | --- |
 | `--tickers`, else `trader/watchlist.json` | the scanner's hits (trader-scanner) |
-| `trader/plan.json` | the trade you are planning (trader-exit) |
+| `trader/plan.json` | the trade you are planning (trader-exit). A `live` or `ordered` plan from an earlier New York day is skipped unless `trader/portfolio.json` still holds shares. The day is the plan's `date`, else `created_at`, else the file's modification time |
 | `trader/portfolio.json` | what you hold (trader-broker records fills there) |
 | Yahoo Finance headline RSS | `https://feeds.finance.yahoo.com/rss/2.0/headline?s=TSLA&region=US&lang=en-US` |
 | Yahoo Finance chart endpoint | the last price against yesterday's close (unofficial, can lag) |

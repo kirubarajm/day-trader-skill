@@ -389,7 +389,8 @@ class PerSymbolAlerts(unittest.TestCase):
                 code, text, err = run_alerts(["add", "--from-plan", "--symbol", sym, "--plan", plan_path,
                                               "--rules", rules, "--state", state,
                                               "--portfolio", os.path.join(d, "empty.json"),
-                                              "--config", os.path.join(d, "none")])
+                                              "--config", os.path.join(d, "none"),
+                                              "--now", "2026-12-15 11:00"])
                 self.assertEqual(code, 0, err)
                 self.assertIn(sym.lower() + "-plan-stop", text)
                 self.assertNotIn("well-", text.lower())

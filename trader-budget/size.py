@@ -840,22 +840,95 @@ def screen_plans(plans, price_doc, cfg, now=None, replay=None, enforce_replay=Fa
     }
 
 
+def _calendar_day(value):
+    """YYYY-MM-DD, or None. A datetime uses its date. A longer string uses the first ten characters."""
+    if isinstance(value, datetime.datetime):
+        return value.date()
+    if isinstance(value, datetime.date):
+        return value
+    text = str(value or "").strip()
+    if len(text) < 10 or text[4] != "-" or text[7] != "-":
+        return None
+    try:
+        return datetime.date(int(text[0:4]), int(text[5:7]), int(text[8:10]))
+    except ValueError:
+        return None
+
+
+def _ny_date_of_instant(text):
+    """An ISO timestamp as a New York date. Naive text is New York wall time, the same as --now."""
+    text = str(text or "").strip()
+    if not text:
+        return None
+    if len(text) == 10:
+        return _calendar_day(text)
+    try:
+        dt = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.date()
+    utc = (dt - dt.utcoffset()).replace(tzinfo=None)
+    return to_eastern(utc).date()
+
+
+def _mtime_ny_date(path):
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        stamp = os.path.getmtime(path)
+    except OSError:
+        return None
+    utc = datetime.datetime.fromtimestamp(stamp, datetime.timezone.utc).replace(tzinfo=None)
+    return to_eastern(utc).date()
+
+
+def plan_trading_day(plan, path=None):
+    """The New York trading day a plan belongs to.
+
+    trader-exit writes "date" as YYYY-MM-DD. That field is the trading day.
+    If it is missing or not a date, "created_at" (UTC) is converted to a New
+    York date. The file's modification time is used only when neither field
+    is a date. Same rule as trader-alerts plan_trading_day.
+    """
+    if isinstance(plan, dict):
+        day = _calendar_day(plan.get("date"))
+        if day:
+            return day
+        if plan.get("created_at"):
+            day = _ny_date_of_instant(plan.get("created_at"))
+            if day:
+                return day
+    return _mtime_ny_date(path)
+
+
 def load_morning_plans(directory, today=None):
-    """Proposed plans in a directory. Stale, closed, and other days are left out."""
+    """Proposed plans in a directory. Stale, closed, and other days are left out.
+
+    A live or ordered plan from an earlier New York day is not a pass. It is
+    not an open position to size against; shares live in the portfolio. The
+    day is plan_trading_day, so a missing "date" still uses "created_at" or
+    the file's modification time."""
     found = []
     if not directory or not os.path.isdir(directory):
         return found
+    today_day = _calendar_day(today)
     for name in sorted(os.listdir(directory)):
         if not name.endswith(".json"):
             continue
+        path = os.path.join(directory, name)
         try:
-            doc = read_json(os.path.join(directory, name), "plan")
+            doc = read_json(path, "plan")
         except SizeError:
             continue
         if not isinstance(doc, dict) or not doc.get("symbol") or not doc.get("entry"):
             continue
         if doc.get("status") in ("stale", "closed"):
             continue
+        if doc.get("status") in ("live", "ordered") and today_day is not None:
+            day = plan_trading_day(doc, path)
+            if day is not None and day < today_day:
+                continue
         if today and doc.get("date") and str(doc["date"]) != str(today):
             continue
         found.append(doc)

@@ -3,7 +3,7 @@
 
     python3 alerts.py clock                          # is the NYSE open? next open / close
     python3 alerts.py quote TSLA --write             # quotes -> trader/prices.json
-    python3 alerts.py quote --holdings --write       # every ticker in your portfolio and plan
+    python3 alerts.py quote --holdings --write       # every ticker in your portfolio and today's plan
     python3 alerts.py add --from-plan                # stop, target and flat-by-close from trader/plan.json
     python3 alerts.py add --symbol TSLA --stop 358.32
     python3 alerts.py add --symbol TSLA --target 370.04
@@ -27,7 +27,12 @@ Rule types:
                   "flat by close" rings at 12:55 on those days
 
 A rule with "date" is only watched on that New York date (rules from a plan
-are for the plan's day only). An above / below alert rings ONCE and then stays
+are for the plan's day only). A plan marked live or ordered belongs to the
+New York session in its "date" field (trader-exit writes that; "created_at"
+is the fallback, and the file's modification time only when neither is a
+date). On a later New York day it is not an open position, unless the
+portfolio still holds shares of that symbol. quote does not rewrite plans.
+An above / below alert rings ONCE and then stays
 quiet until you reset it, unless the rule has "rearm": true (it re-arms when
 the price crosses back). A pct_move alert rings at most once per day.
 
@@ -527,13 +532,143 @@ def plans_dir(plan_path):
     return os.path.join(os.path.dirname(plan_path or "") or ".", "plans")
 
 
-def read_symbol_plan(plan_path, symbol):
+def _calendar_day(value):
+    """YYYY-MM-DD, or None. A datetime uses its date. A longer string uses the first ten characters."""
+    if isinstance(value, datetime.datetime):
+        return value.date()
+    if isinstance(value, datetime.date):
+        return value
+    text = str(value or "").strip()
+    if len(text) < 10 or text[4] != "-" or text[7] != "-":
+        return None
+    try:
+        return datetime.date(int(text[0:4]), int(text[5:7]), int(text[8:10]))
+    except ValueError:
+        return None
+
+
+def _ny_date_of_instant(text):
+    """An ISO timestamp as a New York date. Naive text is New York wall time, the same as --now.
+    A Z or numeric offset is converted to New York. None when it is not a timestamp."""
+    text = str(text or "").strip()
+    if not text:
+        return None
+    if len(text) == 10:
+        return _calendar_day(text)
+    try:
+        dt = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.date()
+    utc = (dt - dt.utcoffset()).replace(tzinfo=None)
+    return to_eastern(utc).date()
+
+
+def _mtime_ny_date(path):
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        stamp = os.path.getmtime(path)
+    except OSError:
+        return None
+    utc = datetime.datetime.fromtimestamp(stamp, datetime.timezone.utc).replace(tzinfo=None)
+    return to_eastern(utc).date()
+
+
+def plan_trading_day(plan, path=None):
+    """The New York trading day a plan belongs to.
+
+    trader-exit writes "date" as YYYY-MM-DD, the session the stop and target
+    were set for. That field is the trading day. If it is missing or not a
+    date, "created_at" (UTC, also written by trader-exit) is converted to a
+    New York date. The file's modification time is used only when neither
+    field is a date, and only when path is the file the plan was read from.
+    Returns a datetime.date, or None when the day cannot be determined.
+    """
+    if isinstance(plan, dict):
+        day = _calendar_day(plan.get("date"))
+        if day:
+            return day
+        if plan.get("created_at"):
+            day = _ny_date_of_instant(plan.get("created_at"))
+            if day:
+                return day
+    return _mtime_ny_date(path)
+
+
+def ny_today(now=None):
+    """The New York calendar date for now (naive UTC, or a --now string)."""
+    if isinstance(now, datetime.datetime):
+        utc = now
+    else:
+        utc = parse_now(now)
+    return to_eastern(utc).date()
+
+
+def earlier_trading_day(plan, today, path=None):
+    """True when the plan's trading day is before today's New York date."""
+    day = plan_trading_day(plan, path)
+    today = _calendar_day(today)
+    if day is None or today is None:
+        return False
+    return day < today
+
+
+def shares_of(portfolio, symbol):
+    """Shares of symbol in a portfolio document. Missing, or not a number, is zero."""
+    if not isinstance(portfolio, dict):
+        return 0.0
+    symbol = str(symbol or "").upper()
+    total = 0.0
+    for p in portfolio.get("positions") or []:
+        if str(p.get("ticker") or p.get("symbol") or "").upper() != symbol:
+            continue
+        try:
+            n = float(p.get("shares", p.get("qty")) or 0)
+        except (TypeError, ValueError):
+            n = 0.0
+        total += n
+    return total
+
+
+def _open_status(plan):
+    """A status that means an open position. No status is the legacy file and still can."""
+    if not isinstance(plan, dict):
+        return False
+    return plan.get("status") not in ("stale", "proposed", "closed", "blocked")
+
+
+def carried_warning(symbol, day):
+    return ("Warning: %s plan from %s is still live and the portfolio holds shares, "
+            "so the stop and target stay watched." % (str(symbol or "").upper(), day))
+
+
+def _warn_carried(plan, path):
+    day = plan_trading_day(plan, path)
+    text = day.isoformat() if day else "an earlier day"
+    print(carried_warning(plan.get("symbol"), text), file=sys.stderr)
+
+
+def _portfolio_doc(portfolio):
+    """A portfolio document, or the document at a path. Missing is an empty book."""
+    if isinstance(portfolio, dict):
+        return portfolio
+    doc = _read(portfolio, {})
+    return doc if isinstance(doc, dict) else {}
+
+
+def read_symbol_plan(plan_path, symbol, today=None, portfolio=None):
     """The plan for one symbol: its own file, else the shared file if it matches.
 
-    A stale plan (written, never ordered) is ignored."""
+    A stale or blocked plan is ignored. A live, ordered, or legacy plan from an
+    earlier New York day is ignored unless the portfolio holds that symbol
+    (shares > 0). This does not write the file."""
     symbol = str(symbol or "").upper()
     if not symbol:
         return None
+    today = ny_today(None) if today is None else _calendar_day(today)
+    book = _portfolio_doc(portfolio)
     per = os.path.join(plans_dir(plan_path), symbol + ".json")
     for path in (per, plan_path):
         doc = _read(path, None)
@@ -543,52 +678,75 @@ def read_symbol_plan(plan_path, symbol):
             continue
         if doc.get("status") in ("stale", "blocked"):
             continue
+        if _open_status(doc) and earlier_trading_day(doc, today, path):
+            if shares_of(book, symbol) > 1e-9:
+                _warn_carried(doc, path)
+                return doc
+            continue
         return doc
     return None
 
 
 def held_symbols(portfolio_path):
-    pf = _read(portfolio_path, {})
+    pf = _portfolio_doc(portfolio_path)
     out = []
-    if not isinstance(pf, dict):
-        return out
     for p in pf.get("positions") or []:
         sym = str(p.get("ticker") or p.get("symbol") or "").upper()
-        try:
-            n = float(p.get("shares", p.get("qty")) or 0)
-        except (TypeError, ValueError):
-            n = 0.0
-        if sym and n > 1e-9 and sym not in out:
+        if sym and shares_of(pf, sym) > 1e-9 and sym not in out:
             out.append(sym)
     return out
 
 
-def plan_is_live(plan):
-    """A plan with no status is the legacy file and still counts. proposed, stale,
-    blocked and closed are not open positions."""
+def plan_is_live(plan, today=None, path=None, portfolio=None):
+    """Whether this plan is an open position. Does not write the file.
+
+    proposed, stale, blocked and closed are not. A plan with no status is the
+    legacy file and counts on its trading day. A live, ordered, or legacy plan
+    from an earlier New York day does not count, unless the portfolio holds
+    that symbol (shares > 0): a position that carried overnight keeps its stop
+    and target. The trading day is plan_trading_day."""
     if not isinstance(plan, dict) or not plan.get("symbol"):
         return False
-    if plan.get("status") in ("stale", "proposed", "closed", "blocked"):
+    if not _open_status(plan):
         return False
+    today = ny_today(None) if today is None else _calendar_day(today)
+    if earlier_trading_day(plan, today, path):
+        return shares_of(_portfolio_doc(portfolio), plan.get("symbol")) > 1e-9
     return True
 
 
-def plan_for_alerts(plan_path, portfolio_path, symbol=None):
-    """Stop and target for the symbol that filled, not whatever plan.json says now."""
+def _earlier_unheld(plan, today, path, portfolio):
+    return (_open_status(plan) and earlier_trading_day(plan, today, path)
+            and shares_of(portfolio, plan.get("symbol")) <= 1e-9)
+
+
+def plan_for_alerts(plan_path, portfolio_path, symbol=None, today=None):
+    """Stop and target for the symbol that filled, not whatever plan.json says now.
+
+    A live plan from an earlier New York day is not an open position unless the
+    portfolio holds the shares. This does not write the plan."""
+    today = ny_today(None) if today is None else _calendar_day(today)
+    portfolio = _portfolio_doc(portfolio_path)
     if symbol:
-        plan = read_symbol_plan(plan_path, symbol)
+        plan = read_symbol_plan(plan_path, symbol, today, portfolio)
         if plan is None:
+            peeked = _peek_symbol_plan(plan_path, symbol)
+            if peeked and _earlier_unheld(peeked[0], today, peeked[1], portfolio):
+                day = plan_trading_day(peeked[0], peeked[1])
+                raise AlertError("the plan for %s is from %s and no shares are held, so it is not an open position"
+                                 % (symbol.upper(), day.isoformat() if day else "an earlier day"))
             raise AlertError("no plan for %s (run trader-exit for that symbol)" % symbol.upper())
         return plan
     found = []
-    for sym in held_symbols(portfolio_path):
-        plan = read_symbol_plan(plan_path, sym)
+    for sym in held_symbols(portfolio):
+        plan = read_symbol_plan(plan_path, sym, today, portfolio)
         if plan:
             found.append(plan)
     if len(found) == 1:
         return found[0]
     if len(found) > 1:
-        lives = [p for p in found if p.get("status") in ("live", "ordered")]
+        marked = [p for p in found if p.get("status") in ("live", "ordered")]
+        lives = marked or found
         if len(lives) == 1:
             return lives[0]
         names = ", ".join(str(p.get("symbol")) for p in found)
@@ -600,25 +758,60 @@ def plan_for_alerts(plan_path, portfolio_path, symbol=None):
     if doc.get("status") == "stale":
         raise AlertError("the plan for %s is stale: it was never ordered, so it is not a live position"
                          % doc.get("symbol"))
+    if _earlier_unheld(doc, today, plan_path, portfolio):
+        day = plan_trading_day(doc, plan_path)
+        raise AlertError("the plan for %s is from %s and no shares are held, so it is not an open position"
+                         % (doc.get("symbol"), day.isoformat() if day else "an earlier day"))
+    if _open_status(doc) and earlier_trading_day(doc, today, plan_path):
+        _warn_carried(doc, plan_path)
     return doc
 
 
+def _peek_symbol_plan(plan_path, symbol):
+    """(doc, path) for the symbol, ignoring the trading-day rule. Stale and blocked are skipped."""
+    symbol = str(symbol or "").upper()
+    per = os.path.join(plans_dir(plan_path), symbol + ".json")
+    for path in (per, plan_path):
+        doc = _read(path, None)
+        if not isinstance(doc, dict):
+            continue
+        if str(doc.get("symbol") or "").upper() != symbol:
+            continue
+        if doc.get("status") in ("stale", "blocked"):
+            continue
+        return doc, path
+    return None
+
+
 def holdings(a):
+    """Tickers in the portfolio plus plans that are open positions today.
+
+    Reads only. An earlier-day live plan is included only when the portfolio
+    holds shares, and then a warning is printed."""
+    today = ny_today(getattr(a, "now", None))
+    portfolio = _portfolio_doc(getattr(a, "portfolio", None))
     syms = []
-    pf = _read(a.portfolio, {})
-    for p in pf.get("positions", []) if isinstance(pf, dict) else []:
+    warned = set()
+    for p in portfolio.get("positions") or []:
         syms.append(str(p.get("ticker") or p.get("symbol") or "").upper())
-    plan = _read(a.plan, {})
-    if plan_is_live(plan):
-        syms.append(str(plan["symbol"]).upper())
-    folder = plans_dir(a.plan)
+
+    def take(doc, path):
+        if not plan_is_live(doc, today, path, portfolio):
+            return
+        sym = str(doc.get("symbol") or "").upper()
+        if earlier_trading_day(doc, today, path) and sym not in warned:
+            _warn_carried(doc, path)
+            warned.add(sym)
+        syms.append(sym)
+
+    take(_read(getattr(a, "plan", None), {}), getattr(a, "plan", None))
+    folder = plans_dir(getattr(a, "plan", None))
     if os.path.isdir(folder):
         for name in sorted(os.listdir(folder)):
             if not name.endswith(".json"):
                 continue
-            doc = _read(os.path.join(folder, name), None)
-            if plan_is_live(doc):
-                syms.append(str(doc["symbol"]).upper())
+            path = os.path.join(folder, name)
+            take(_read(path, None), path)
     return [s for s in syms if s]
 
 
@@ -714,7 +907,8 @@ def cmd_add(a):
     doc = _read(a.rules, {"rules": []})
     doc.setdefault("rules", [])
     if a.from_plan:
-        plan = plan_for_alerts(a.plan, getattr(a, "portfolio", None), a.symbol)
+        plan = plan_for_alerts(a.plan, getattr(a, "portfolio", None), a.symbol,
+                               ny_today(getattr(a, "now", None)))
         cfg = _read(a.config, {}) if a.config else {}
         new = rules_from_plan(plan, (cfg or {}).get("flat_by"))
         ids = {r["id"] for r in new}
@@ -844,6 +1038,7 @@ def main(argv=None):
     p.add_argument("--plan", default="trader/plan.json")
     p.add_argument("--portfolio", default="trader/portfolio.json",
                    help="open positions; their plan wins over a newer shared plan.json")
+    p.add_argument("--now", help="pretend it is this time (no offset = New York time)")
     p.add_argument("--config", default="trader/config.json", help="flat_by when the plan has none")
     p.add_argument("--label", help="what a time alert says, e.g. \"flat by close\"")
     p.add_argument("--before-close", action="store_true",

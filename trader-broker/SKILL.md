@@ -38,6 +38,7 @@ python3 "${CLAUDE_SKILL_DIR}/ticket.py" approve --index 1 --reply "yes"
 python3 "${CLAUDE_SKILL_DIR}/ticket.py" result --index 1 --status placed --broker-id ID --filled-qty 8 --filled-price 364.20
 python3 "${CLAUDE_SKILL_DIR}/ticket.py" fill --symbol TSLA --side sell --qty 8 --price 370.04
 python3 "${CLAUDE_SKILL_DIR}/ticket.py" flatten --symbol TSLA --qty 8
+python3 "${CLAUDE_SKILL_DIR}/ticket.py" tidy-plans
 python3 "${CLAUDE_SKILL_DIR}/ticket.py" log
 ```
 
@@ -53,7 +54,7 @@ is a real yes for that order, builds the flatten ticket, and keeps the log in
 | `trader/state/risk.json` | trader-risk's verdicts; only a PASS from today is READY |
 | `trader/state/broker.json` | every yes, no, placed, failed and filled, with each entry's max loss |
 | `trader/portfolio.json` | cash and shares, updated by `fill`, by `result --filled-qty`, and by `fill --broker snapshot.json` |
-| `trader/plan.json` | the flat-by time for `flatten`. `flatten` reads `trader/plans/SYMBOL.json` for the symbol being closed |
+| `trader/plan.json` | the flat-by time for `flatten`. `flatten` reads `trader/plans/SYMBOL.json` for the symbol being closed. `tidy-plans` closes a `live` plan from an earlier New York day when this portfolio holds no shares |
 
 ## Setup A: Alpaca (official MCP server, Claude Desktop)
 
@@ -215,7 +216,21 @@ that draft orders to Needs approval too.
   stop filled, or the snapshot lists positions and this symbol is not among
   them), `trader/plans/SYMBOL.json` is marked closed and any open flatten
   ticket for that symbol in `trader/orders.json` is marked void, so it cannot
-  be sent later. An entry that trader-risk blocks is marked `blocked` on that
+  be sent later. The same sync also closes a `live` plan whose trading day is
+  before today when the portfolio holds no shares, even if the snapshot has
+  no positions list. The trading day is the plan's `date` (YYYY-MM-DD from
+  trader-exit). `created_at` is used only when `date` is missing, and the
+  file's modification time only when neither is a date. The daily routine
+  calls tidy-plans before it treats plans as holdings. That command does not
+  call a broker:
+
+      python3 "${CLAUDE_SKILL_DIR}/ticket.py" tidy-plans
+
+  A `live` plan from an earlier day with no shares is marked `closed`, and
+  `closed_reason` is `closed: plan from YYYY-MM-DD still live, no position held`.
+  If the portfolio still holds the symbol, the plan stays `live` and the
+  command prints a warning, so the stop and target stay watched. Today's
+  live plan is left alone. `quote` does not do this. An entry that trader-risk blocks is marked `blocked` on that
   ticket (reason and time) and the plan is `blocked`, not `live`. `show` and
   `approve` refuse a void, closed, or blocked ticket, even if a later risk
   file would pass it. A trim at the position cap is printed on the ticket as

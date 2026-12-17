@@ -71,6 +71,9 @@ If `trader/config.json` does not exist, copy `config.example.json` into
   survivor is sized up to the single-trade ceiling. Each trade is the lesser of usable cash
   divided by N and that ceiling. Usable cash is the cash after the buffer. Point `--plans` at
   the directory of this morning's plans and the screen writes `trader/state/passes.json`.
+  A live plan from an earlier New York day is not a pass. Open positions are the
+  shares in the portfolio, not a plan file. The day is the plan's `date`
+  (trader-exit), else `created_at`, else the file's modification time.
   `--passes N` is the pre-check count, and the screen wins when both are given. One pass with
   a 75% ceiling can use up to 75% even when `max_position_pct` is 30. `max_order_usd` and the
   loss limits still apply. trader-risk uses that same ceiling while the mode is on.

@@ -142,9 +142,18 @@ python3 trader-risk/check.py                                           # PASS / 
 python3 trader-broker/ticket.py show                                   # the tickets, READY or not
 python3 trader-alerts/alerts.py add --from-plan --symbol CCEP          # that fill's stop, target, flat by close
 python3 trader-alerts/alerts.py check                                  # rings what hit, once
+python3 trader-broker/ticket.py tidy-plans                             # close earlier-day live plans with no shares
 python3 trader-analyst/facts.py TSLA                                   # quarters, growth, EPS
 python3 trader-pelosi/ptr.py index --member pelosi                     # her PTRs this year
 ```
+
+A plan's trading day is the New York session in its `date` field, which trader-exit writes as YYYY-MM-DD. If that field is missing, `created_at` (UTC, also written by trader-exit) is converted to a New York date. The file's modification time is used only when neither field is a date. On a later New York day a plan marked `live` or `ordered`, and a legacy plan with no status, is not an open position. `quote --holdings`, `add --from-plan`, and the news check ignore it. `quote` does not rewrite the file. If `trader/portfolio.json` still has shares of that symbol (more than zero), the plan still counts, so a position that carried overnight keeps its stop and target watched, and the tool prints a warning. The daily routine closes the leftovers before it treats plans as holdings. It does not call a broker:
+
+```bash
+python3 trader-broker/ticket.py tidy-plans
+```
+
+That reads `trader/plan.json`, `trader/plans/*.json`, and `trader/portfolio.json`. A `live` plan from an earlier day with no shares is marked `closed`, and `closed_reason` is `closed: plan from YYYY-MM-DD still live, no position held`. Today's live plan is left alone. `ticket.py fill --broker snapshot.json` closes those same plans when it writes the book, including when the snapshot has no positions list. trader-risk counts open positions from the shares in the portfolio, not from a plan's status. trader-budget already refuses a plan from another day, and a live plan from an earlier day is not a split-sizing pass.
 
 `max_confirm` in `trader/config.json` (see `trader-budget/config.example.json`) is how many opening-range candidates the scanner confirms with a full chart, most traded first. When the key is missing it stays 200, which is what the scanner does today. `0` confirms every candidate. `--max-confirm` on the command overrides the config for that run.
 

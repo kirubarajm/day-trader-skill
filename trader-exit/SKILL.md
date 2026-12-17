@@ -46,7 +46,7 @@ level`, `--offline FILE` (a saved Yahoo chart JSON for an ATR stop).
 | `trader/entry.json` | the trigger from trader-entry: symbol, entry price, time, bar, opening range |
 | `trader/config.json` | `flat_by` (15:55) and `min_reward_risk` (1.0: a note here, trader-risk enforces it) |
 | Yahoo chart API | only for an `atr:K` stop: the session's bars up to the entry bar, free and unofficial |
-| `trader/plan.json` | with `--write`: the latest plan. Also written to `trader/plans/SYMBOL.json`, so a later name does not erase this stop and target. A plan that never became an order is marked stale and is not a live position |
+| `trader/plan.json` | with `--write`: the latest plan. Also written to `trader/plans/SYMBOL.json`, so a later name does not erase this stop and target. A plan that never became an order is marked stale and is not a live position. `date` is the New York session (YYYY-MM-DD). Later tools use that field as the plan's trading day; `created_at` is only the fallback |
 
 ## Stops and targets
 

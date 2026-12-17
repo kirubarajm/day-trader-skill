@@ -315,7 +315,8 @@ def _p(x):
 
 def account(cfg, portfolio, prices):
     """Starting account: cash and position values. No portfolio = a fresh
-    account funded with the budget."""
+    account funded with the budget. A plan file marked live is not a position:
+    only shares in this portfolio count."""
     warnings = []
     if portfolio is None:
         budget = _f(cfg.get("budget"))

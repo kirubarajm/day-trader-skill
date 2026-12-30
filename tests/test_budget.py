@@ -27,7 +27,7 @@ CONTRACT_CFG = {
     "max_chase_pct": 2.0, "min_edge_pts": 0.05, "replan_faded": False,
     "replan_max_below_breakout_pct": 1.0, "require_stop": True,
     "no_entries_before": "09:45", "no_entries_after": "15:30", "flat_by": "15:55",
-    "fractional": False, "broker": "alpaca", "paper": True, "blocked": [],
+    "fractional": False, "whole_share_max_cut_pct": 0, "broker": "alpaca", "paper": True, "blocked": [],
     "allow_options": False, "allow_margin": False, "allow_short": False, "pdt_guard": False,
     "max_confirm": 200,
     "sec_user_agent": "Your Name you@example.com",

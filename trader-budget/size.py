@@ -51,6 +51,11 @@ limits apply, and the count is cut off at 6 decimal places so the dollars
 still fit. That fraction is not written as a bracket. Alpaca rejects a
 fractional bracket, and Robinhood's stop/target pair (place_advanced_order)
 takes whole shares only. The stop and target stay in the plan.
+whole_share_max_cut_pct (default 0, off) is opt-in. When it is above 0 and
+fractional is true, a fractional qty whose leftover fraction costs at most
+that percent of the sized dollars is cut down to whole shares, so the
+whole-share bracket and Robinhood stop/target paths can apply. 0 keeps
+today's fractional quantity.
 
 The entry it sizes at: a limit order's limit price; for a market order the
 plan's entry, or the price in trader/prices.json if that is fresh (under 15
@@ -137,6 +142,7 @@ DEFAULTS = {
     "no_entries_after": "15:30",
     "flat_by": "15:55",
     "fractional": False,
+    "whole_share_max_cut_pct": 0,
     "broker": "alpaca",
     "paper": True,
     "blocked": [],
@@ -402,6 +408,40 @@ def shares_for(usd, per_share, fractional=False):
     if micro % 1000000 == 0:
         return micro // 1000000
     return micro / 1000000.0
+
+
+def whole_share_cut(qty, entry_ref, cfg, fractional):
+    """Maybe drop a fractional qty to whole shares when the leftover costs little.
+
+    whole_share_max_cut_pct default 0 is off and keeps today's quantity.
+    When the key is above 0 and fractional is true: w = floor(qty). If w >= 1
+    and (qty - w) * entry_ref is at most that percent of qty * entry_ref,
+    return w. w is never above qty, so every dollar limit still holds.
+    Returns (qty, note). note is a plain line, or None when the key is off."""
+    pct = _f((cfg or {}).get("whole_share_max_cut_pct"))
+    if pct is None:
+        pct = 0.0
+    if not fractional or pct <= 0 or qty is None or float(qty) <= 0:
+        return qty, None
+    q = float(qty)
+    w = int(math.floor(q + EPS))
+    cut_shares = q - w
+    sized = q * float(entry_ref)
+    cut_usd = cut_shares * float(entry_ref)
+    if w < 1:
+        note = ("Kept %s shares: rounding down is 0 whole shares, so the fractional quantity stays."
+                % format_qty(q))
+        return qty, note
+    if cut_shares <= EPS:
+        return qty, None
+    cap = (pct / 100.0) * sized
+    if cut_usd <= cap + EPS:
+        note = ("Whole shares: %d instead of %s (cut %s, %.2f%% of the sized dollars)."
+                % (w, format_qty(q), money(cut_usd), 100.0 * cut_usd / sized if sized else 0.0))
+        return w, note
+    note = ("Kept %s shares: rounding to %d would cut %s (%.2f%%), over whole_share_max_cut_pct %s."
+            % (format_qty(q), w, money(cut_usd), 100.0 * cut_usd / sized if sized else 0.0, _num(pct)))
+    return qty, note
 
 
 def _price(x):
@@ -1457,6 +1497,7 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
     bound = [l["name"] for l in limits if l["shares"] == qty]
     for l in limits:
         l["binds"] = l["name"] == bound[0]
+    qty, whole_cut_note = whole_share_cut(qty, ref, c, fractional)
     cost = round(qty * ref, 2)
     loss = round(qty * risk_c / 100.0, 2)
     refusal = None
@@ -1503,6 +1544,7 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
         "cash_buffer_pct": buf_pct, "cash_buffer": cash_buffer, "cash_available": available,
         "max_loss_per_trade_usd": max_loss, "limits": limits, "qty": qty, "bound_by": bound[0],
         "cost": cost, "max_loss": loss, "flat_by": plan.get("flat_by") or c.get("flat_by"),
+        "whole_share_cut": whole_cut_note,
         "order_type": "limit" if limit is not None else "market", "refusal": refusal,
         "recheck": gate.get("recheck"),
         "qualifies": bool(gate.get("qualifies")) and not refusal,
@@ -1591,6 +1633,8 @@ def plan_report(s, order, notes=()):
             lines.append("  %-13s %-58s %8s shares%s" % (l["name"], l["how"], format_qty(l["shares"]),
                                                           "  <- binds" if l["binds"] else ""))
     lines.append("")
+    if s.get("whole_share_cut"):
+        lines.append(s["whole_share_cut"])
     if order is None:
         lines.append("No order: " + s["refusal"])
         lines.append("Education and tooling, not financial advice.")

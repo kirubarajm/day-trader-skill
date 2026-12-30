@@ -24,7 +24,9 @@ Rule types:
   time            the New York clock passed "at" (HH:MM) on a trading day
                   (rings once per trading day); "before_close": true moves it
                   3 hours earlier on a 1:00 p.m. early close, so a 15:55
-                  "flat by close" rings at 12:55 on those days
+                  "flat by close" rings at 12:55 on those days. A plan whose
+                  flat_by is already the early-close time (12:55) rings at
+                  that time: the shift applies once.
 
 A rule with "date" is only watched on that New York date (rules from a plan
 are for the plan's day only). A plan marked live or ordered belongs to the
@@ -423,9 +425,14 @@ def _rang_today(stamp, today):
 
 
 def ring_time(rule, status):
-    """The time a time rule rings today, moved 3 hours earlier on an early close if "before_close"."""
+    """The time a time rule rings today, moved 3 hours earlier on an early close if "before_close".
+
+    The shift applies only when "at" is still a regular-session time (after
+    1:00 p.m.). A plan whose flat_by is already the early-close time, such as
+    12:55, is left alone so the alert does not move twice. A manual
+    `add --at 15:55 --before-close` still rings at 12:55 on those days."""
     at = _hhmm(rule.get("at"))
-    if rule.get("before_close") and status.get("early_close"):
+    if rule.get("before_close") and status.get("early_close") and at > EARLY:
         at = (datetime.datetime.combine(datetime.date(2000, 1, 1), at) - datetime.timedelta(hours=3)).time()
     return at
 
@@ -516,10 +523,17 @@ def rules_from_plan(plan, cfg_flat_by=None):
         out.append({"id": "%s-plan-%s" % (sym.lower(), key), "symbol": sym, "type": typ, "price": float(v),
                     "note": word + (": " + label if label else "")})
     flat = plan.get("flat_by") or cfg_flat_by or "15:55"
-    if _hhmm(flat) is None:
+    flat_at = _hhmm(flat)
+    if flat_at is None:
         raise AlertError("the plan's flat_by %r is not a time like 15:55" % flat)
-    out.append({"id": "%s-flat-by" % sym.lower(), "symbol": sym, "type": "time", "at": flat,
-                "label": "flat by close", "before_close": True})
+    rule = {"id": "%s-flat-by" % sym.lower(), "symbol": sym, "type": "time", "at": flat,
+            "label": "flat by close"}
+    # trader-exit already writes 12:55 on a 1:00 p.m. early close. Tag
+    # before_close only when flat_by is still a regular-session time, so
+    # ring_time does not subtract another 3 hours.
+    if flat_at > EARLY:
+        rule["before_close"] = True
+    out.append(rule)
     if plan.get("date"):
         for r in out:
             r["date"] = str(plan["date"])

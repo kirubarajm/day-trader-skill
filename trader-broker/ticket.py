@@ -747,6 +747,18 @@ def sell_realized_loss(pf, symbol, qty, price):
     return loss if loss > 0 else 0.0
 
 
+def sell_realized_pnl(pf, symbol, qty, price):
+    """Signed dollars on a sell from the FIFO lots relieved: proceeds minus cost.
+
+    Positive is a gain, negative is a loss. None if the cost basis is unknown.
+    trader-risk still counts realized_loss only; this field is the full result."""
+    cost = fifo_cost(_find_pos(pf, symbol), qty)
+    if cost is None:
+        return None
+    proceeds = round(float(qty) * float(price), 2)
+    return round(proceeds - cost, 2)
+
+
 def fill_matches(rec, symbol, side, qty, price, date=None, broker_id=None):
     if rec.get("status") != "filled":
         return False
@@ -772,11 +784,13 @@ def already_logged(state, symbol, side, qty, price, date=None, broker_id=None):
 
 
 def log_fill(state_path, now, today, symbol, side, qty, price, kind=None, realized_loss=None,
-             max_loss=None, broker_order_id=None, setup=None):
+             max_loss=None, broker_order_id=None, setup=None, realized_pnl=None):
     """A fill in the log, so trader-risk can count entries, realized losses and day trades.
 
     Buys and sells are both recorded. The same broker id, or the same symbol, side,
-    quantity and price on this date, is not written twice."""
+    quantity and price on this date, is not written twice. A sell also records
+    realized_pnl (signed dollars from the FIFO lots). realized_loss stays the
+    dollars lost, or 0 on a gain, so the daily-loss count is unchanged."""
     state = load_state(state_path)
     side = str(side).lower()
     symbol = str(symbol).upper()
@@ -793,6 +807,8 @@ def log_fill(state_path, now, today, symbol, side, qty, price, kind=None, realiz
         rec["setup"] = setup
     if realized_loss is not None:
         rec["realized_loss"] = round(float(realized_loss), 2)
+    if realized_pnl is not None:
+        rec["realized_pnl"] = round(float(realized_pnl), 2)
     if max_loss is not None:
         rec["max_loss"] = round(float(max_loss), 2)
     if broker_order_id:
@@ -924,14 +940,17 @@ def sync_from_broker(portfolio_path, state_path, broker, cfg, now, today, plan_p
                 stamp_entry_max_loss(state_path, today, fill["symbol"], loss)
             continue
         realized = fill.get("realized_loss")
-        if realized is None and fill["side"] == "sell":
-            realized = sell_realized_loss(previous, fill["symbol"], fill["qty"], fill["price"])
+        pnl = None
+        if fill["side"] == "sell":
+            pnl = sell_realized_pnl(previous, fill["symbol"], fill["qty"], fill["price"])
+            if realized is None:
+                realized = sell_realized_loss(previous, fill["symbol"], fill["qty"], fill["price"])
         kind = "entry" if fill["side"] == "buy" else "exit"
         setup = None
         if plan_path and fill["side"] == "buy":
             setup = (plan_for_symbol(plan_path, fill["symbol"]) or {}).get("setup")
         log_fill(state_path, now, today, fill["symbol"], fill["side"], fill["qty"], fill["price"],
-                 kind, realized, loss, fill.get("id"), setup)
+                 kind, realized, loss, fill.get("id"), setup, realized_pnl=pnl)
         state = load_state(state_path)
     pf = _portfolio_from_broker(broker, previous, cfg)
     if pf is not None:
@@ -1335,8 +1354,10 @@ def cmd_result(a):
     if a.status == "placed" and a.filled_qty and a.filled_price:
         pre = read_json(a.portfolio, "portfolio", required=False)
         realized = None
+        pnl = None
         if str(rec.get("side", "")).lower() == "sell":
             realized = sell_realized_loss(pre, rec["symbol"], a.filled_qty, a.filled_price)
+            pnl = sell_realized_pnl(pre, rec["symbol"], a.filled_qty, a.filled_price)
         try:
             apply_fill(a.portfolio, cfg, rec["symbol"], rec["side"], a.filled_qty, a.filled_price, today)
         except TicketError:
@@ -1347,7 +1368,7 @@ def cmd_result(a):
         if loss is None and str(rec.get("side") or "").lower() == "buy":
             loss = _entry_loss(plan_path, a.orders, rec["symbol"], a.filled_qty, a.filled_price)
         log_fill(a.state, now, today, rec["symbol"], rec["side"], a.filled_qty, a.filled_price,
-                 kind, realized, loss, a.broker_id, rec.get("setup"))
+                 kind, realized, loss, a.broker_id, rec.get("setup"), realized_pnl=pnl)
         if loss is not None and str(rec.get("side") or "").lower() == "buy":
             stamp_entry_max_loss(a.state, today, rec["symbol"], loss)
         pf = read_json(a.portfolio, "portfolio", required=False) or {}
@@ -1386,6 +1407,7 @@ def cmd_fill(a):
     else:
         pre = read_json(a.portfolio, "portfolio", required=False)
         realized = sell_realized_loss(pre, a.symbol, a.qty, a.price) if a.side == "sell" else None
+        pnl = sell_realized_pnl(pre, a.symbol, a.qty, a.price) if a.side == "sell" else None
         try:
             pf = apply_fill(a.portfolio, cfg, a.symbol, a.side, a.qty, a.price, date)
         except TicketError:
@@ -1396,7 +1418,8 @@ def cmd_fill(a):
         setup = None
         if a.side == "buy":
             setup = (plan_for_symbol(plan_path, a.symbol) or {}).get("setup")
-        log_fill(a.state, now, date, a.symbol, a.side, a.qty, a.price, kind, realized, loss, None, setup)
+        log_fill(a.state, now, date, a.symbol, a.side, a.qty, a.price, kind, realized, loss, None, setup,
+                 realized_pnl=pnl)
         if loss is not None:
             stamp_entry_max_loss(a.state, date, a.symbol, loss)
         _mark_plan_for_fill(plan_path, a.symbol, a.side, pf, orders_path)
@@ -1483,8 +1506,20 @@ def cmd_log(a):
         extra = (" id " + r["broker_order_id"]) if r.get("broker_order_id") else ""
         reply = (' reply "%s"' % r["reply"]) if r.get("reply") and r["status"] in ("approved", "declined") else ""
         loss = (" max loss %s" % _money(r["max_loss"])) if r.get("max_loss") is not None and r["status"] == "placed" else ""
+        pnl = ""
+        if r.get("status") == "filled" and str(r.get("side") or "").lower() == "sell":
+            if r.get("realized_pnl") is not None:
+                v = float(r["realized_pnl"])
+                if v > 0:
+                    pnl = " gain %s" % _money(v)
+                elif v < 0:
+                    pnl = " loss %s" % _money(-v)
+                else:
+                    pnl = " pnl %s" % _money(0)
+            elif r.get("realized_loss"):
+                pnl = " loss %s" % _money(r["realized_loss"])
         idx = ("#%s" % r["index"]) if r.get("index") is not None else "  "
-        print("%s  %s %-9s %s%s%s%s" % (r.get("at"), idx, r.get("status"), r.get("plain"), reply, loss, extra))
+        print("%s  %s %-9s %s%s%s%s%s" % (r.get("at"), idx, r.get("status"), r.get("plain"), reply, loss, pnl, extra))
     placed = sum(1 for r in rows if r.get("status") == "placed")
     print("%d placed%s." % (placed, "" if a.all else " today"))
     return 0

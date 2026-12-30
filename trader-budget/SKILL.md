@@ -117,6 +117,7 @@ If `trader/config.json` does not exist, copy `config.example.json` into
   ("09:45" / "15:30") and **flat_by** ("15:55"), all New York time.
 - **blocked**: tickers they never want to trade.
 - **fractional**: false (the example, and a missing key) keeps whole shares. true allows part of a share, still inside the same dollar limits.
+- **whole_share_max_cut_pct**: 0 (the example, and a missing key) keeps today's fractional quantity. When the key is above 0 and `fractional` is true, sizing first computes the fractional qty with every limit applied, then lets `w = floor(qty)`. If `w >= 1` and the leftover `(qty - w) * entry` is at most `whole_share_max_cut_pct` percent of `qty * entry`, the order uses `w` whole shares. `w` is never above `qty`, so every limit still holds. Max loss and the other derived fields are recomputed from `w`. A leftover that costs more than that percent, or a qty under 1 share, stays fractional. Split sizing applies the same cut on each slot. The report prints one plain line saying which quantity was chosen and the dollar cut. A whole-share qty is then a whole-share order: Alpaca gets a bracket, and Robinhood can take the stop and target with `place_advanced_order` after the fill.
 - Keep **paper** true until they have watched it work on a paper account.
 
 ## Step 2: size the trade
@@ -149,7 +150,9 @@ entry only, not a bracket: Alpaca rejects a fractional bracket, and
 Robinhood cannot put a stop and a target on a fractional quantity (trader-broker).
 The stop and target stay in the plan. `qty` in the order is a string, `"8"`
 or `"0.815217"`. A fractional limit is refused. Both brokers take a fraction
-on a market order.
+on a market order. With `whole_share_max_cut_pct` above 0, a fractional qty
+whose leftover costs little is cut to whole shares and then written as a
+bracket, so the stop and target can rest at the broker.
 
 It refuses, and writes no order, when: the size is zero shares, the order is
 under the minimum, reward:risk is under `min_reward_risk`, the fresh price is

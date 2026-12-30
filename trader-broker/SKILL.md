@@ -155,6 +155,14 @@ long, the same whole `quantity`, `take_profit_limit_price` and
 least 0.25% from the last trade and the two prices are at least $0.10 apart.
 The stop leg is a stop-market. Do not send the pair before the entry has filled.
 
+When trader-budget cuts a fractional size to whole shares (`whole_share_max_cut_pct`),
+the ticket is a whole-share Robinhood entry: `review_equity_order`, then
+`place_equity_order` with that whole `quantity`. After the fill, the stop and
+target are the usual second order: `review_advanced_order`, then
+`place_advanced_order`, side sell, the same whole `quantity`,
+`take_profit_limit_price` and `stop_loss_stop_price`. Do not treat that fill
+as a fractional position whose stop lives only in the plan.
+
 A fractional fill cannot take that pair. `place_advanced_order` takes a
 whole-share quantity, and a stop or a limit also takes whole shares. Do not
 call it with a fractional quantity, and do not say the stop is at Robinhood.
@@ -207,7 +215,11 @@ that draft orders to Needs approval too.
 - When the stop-loss or the take-profit fills, record it:
   `ticket.py fill --symbol TSLA --side sell --qty 8 --price 358.32`.
   That writes the sell to `trader/state/broker.json` and updates
-  `trader/portfolio.json`. Pass `--broker snapshot.json` (a file you saved from
+  `trader/portfolio.json`. The sell records `realized_loss` (0 on a gain, the
+  dollars lost otherwise) and `realized_pnl` (signed dollars from the FIFO
+  lots: positive is a gain, negative is a loss). trader-risk still counts
+  `realized_loss` only. `ticket.py log` prints the gain or the loss on the
+  sell line. Pass `--broker snapshot.json` (a file you saved from
   the broker: cash, positions, filled orders) to sync both from that snapshot.
   The tool does not call the broker. Every filled buy and sell in the snapshot
   is logged once. A buy is logged with its planned max loss, shares times the

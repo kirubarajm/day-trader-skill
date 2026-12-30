@@ -23,6 +23,7 @@
   "no_entries_after": "15:30",
   "flat_by": "15:55",
   "fractional": false,
+  "whole_share_max_cut_pct": 0,
   "broker": "alpaca",
   "paper": true,
   "blocked": [],

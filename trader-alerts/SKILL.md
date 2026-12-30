@@ -73,7 +73,14 @@ and `add --from-plan` skip it. If the portfolio still holds that symbol
 warning. Closing those files is `ticket.py tidy-plans` in trader-broker, not
 this command. `quote` does not write plans. A `time`
 rule with `"before_close": true` moves 3 hours earlier on a 1:00 p.m. early
-close, so "flat by close" at 15:55 rings at 12:55 on those days.
+close, so "flat by close" at 15:55 rings at 12:55 on those days. The shift
+applies once. trader-exit already writes a plan's `flat_by` as 12:55 on a
+1:00 p.m. half-day, and `add --from-plan` then leaves `before_close` off
+when that time is already on or before 13:00, so the alert rings at 12:55
+rather than 09:55. `ring_time` also skips the shift when `at` is already on
+or before the early close, which covers a rule saved with both `"at":
+"12:55"` and `"before_close": true`. A manual `add --at 15:55 --before-close`
+still rings at 12:55 on those days.
 
 ## Quotes
 

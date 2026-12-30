@@ -74,7 +74,10 @@ time machine from the live price (trader-timemachine) and requires the
 target-first rate to beat 1/(1+R), and, when the signal is stale, requires
 the live price to still be above the breakout (the opening-range high, or
 the plan's level; for a pre-market high breakout, the pre-market high).
-A live price more than max_chase_pct past the entry is
+The replay must beat 1/(1+R) by min_edge_pts (default 0.05, floor 0.02).
+When replan_faded is true, a long opening-range plan that fails that stale
+breakout check can be rebuilt once from the live price instead of being
+dropped. A live price more than max_chase_pct past the entry is
 skipped with no recheck. The result and the reason are printed and stored
 on the order. Pass --chart with the 5-minute bars so the replay can run.
 
@@ -126,6 +129,9 @@ DEFAULTS = {
     "chase_recheck_pct": 0.5,
     "stale_signal_minutes": 15,
     "max_chase_pct": 2.0,
+    "min_edge_pts": 0.05,
+    "replan_faded": False,
+    "replan_max_below_breakout_pct": 1.0,
     "require_stop": True,
     "no_entries_before": "09:45",
     "no_entries_after": "15:30",
@@ -142,7 +148,8 @@ DEFAULTS = {
 EPS = 1e-9
 FRESH_MINUTES = 15
 SETUP_WORDS = {"orb": "opening-range breakout", "flag": "flag", "bounce": "oversold bounce",
-               "premarket_high": "pre-market high breakout"}
+               "premarket_high": "pre-market high breakout",
+               "orb_replan": "opening-range breakout re-plan"}
 
 
 class SizeError(Exception):
@@ -617,13 +624,247 @@ def _load_timemachine():
     return mod
 
 
+def _load_exit():
+    mod = getattr(_load_exit, "mod", None)
+    if mod is not None:
+        return mod
+    import importlib.util
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "trader-exit", "exit.py")
+    spec = importlib.util.spec_from_file_location("trader_exit_replan", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _load_exit.mod = mod
+    return mod
+
+
+def min_edge_pts(cfg):
+    """The replay cutoff from config, clamped the same way as the time machine."""
+    return _load_timemachine().resolve_min_edge_pts(cfg or {})
+
+
+def _setup_key(plan):
+    return str((plan or {}).get("setup") or "").lower().replace("-", "_")
+
+
+def _is_long_orb(plan):
+    return str((plan or {}).get("side") or "buy").lower() != "sell" and _setup_key(plan) == "orb"
+
+
+def _or_midpoint(plan):
+    orr = (plan or {}).get("opening_range") or {}
+    if not isinstance(orr, dict):
+        return None
+    hi, lo = _f(orr.get("high")), _f(orr.get("low"))
+    if hi is None or lo is None or hi <= lo:
+        return None
+    return (hi + lo) / 2.0
+
+
+def _replan_stop_rule(plan):
+    raw = str((plan or {}).get("stop_rule") or "or_mid").lower().replace("-", "_")
+    if raw in ("or_mid", "or_low", "pct"):
+        return raw
+    mid, stop = _or_midpoint(plan), _f((plan or {}).get("stop"))
+    if mid is not None and stop is not None and abs(mid - stop) < 0.02:
+        return "or_mid"
+    orr = (plan or {}).get("opening_range") or {}
+    lo = _f(orr.get("low")) if isinstance(orr, dict) else None
+    if lo is not None and stop is not None and abs(lo - stop) < 0.02:
+        return "or_low"
+    return "or_mid"
+
+
+def _entry_slot_from_now(now_utc, plan):
+    """Last completed 5-minute close as (entry_bar, entry_time), else the plan's."""
+    if now_utc is None:
+        return (plan or {}).get("entry_bar"), (plan or {}).get("entry_time")
+    local = to_eastern(now_utc)
+    mins = local.hour * 60 + local.minute
+    close_min = mins - (mins % 5)
+    open_min = 9 * 60 + 30
+    if close_min <= open_min:
+        close_min = open_min + 5
+    k = (close_min - open_min) // 5 - 1
+    k = max(0, min(76, k))
+    h, m = divmod(open_min + 5 * (k + 1), 60)
+    clock = "%d:%02d %s" % (h % 12 or 12, m, "AM" if h < 12 else "PM")
+    return k, clock
+
+
+def replans_state_path(state_path):
+    folder = os.path.dirname(state_path or "") or "."
+    return os.path.join(folder, "replans.json")
+
+
+def read_replans(path, today):
+    if not path or not os.path.isfile(path):
+        return {}
+    try:
+        doc = read_json(path, "replans")
+    except SizeError:
+        return {}
+    if not isinstance(doc, dict) or str(doc.get("date") or "") != str(today):
+        return {}
+    symbols = doc.get("symbols")
+    return symbols if isinstance(symbols, dict) else {}
+
+
+def already_replanned(path, today, symbol):
+    return str(symbol or "").upper() in read_replans(path, today)
+
+
+def record_replan(path, today, symbol, plan):
+    """One successful re-plan per symbol per New York day. No balances."""
+    if not path:
+        return
+    symbols = read_replans(path, today)
+    symbols[str(symbol).upper()] = {
+        "at": (plan or {}).get("created_at"),
+        "setup": "orb_replan",
+        "entry": (plan or {}).get("entry"),
+        "stop": (plan or {}).get("stop"),
+        "target": (plan or {}).get("target"),
+    }
+    doc = {"created_by": "trader-budget", "date": today, "symbols": symbols}
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh, indent=2)
+        fh.write("\n")
+    os.replace(tmp, path)
+
+
+def write_plan_files(plan_path, plan):
+    """Write the shared plan and plans/SYMBOL.json, the same pair trader-exit writes."""
+    if not plan_path or not isinstance(plan, dict):
+        return
+    stored = dict(plan)
+    stored.setdefault("status", "proposed")
+    folder = os.path.dirname(plan_path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    tmp = plan_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(stored, fh, indent=2)
+        fh.write("\n")
+    os.replace(tmp, plan_path)
+    sym = str(stored.get("symbol") or "").upper()
+    if not sym:
+        return
+    plans = os.path.join(folder or ".", "plans")
+    os.makedirs(plans, exist_ok=True)
+    per = os.path.join(plans, sym + ".json")
+    tmp = per + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(stored, fh, indent=2)
+        fh.write("\n")
+    os.replace(tmp, per)
+
+
+def try_replan_faded(plan, live, cfg, now, replay, enforce_replay):
+    """A fresh long ORB plan from the live price, or (None, reason)."""
+    c = dict(DEFAULTS)
+    c.update(cfg or {})
+    if live is None:
+        return None, "a faded breakout re-plan needs a fresh live price"
+    mid = _or_midpoint(plan)
+    if mid is None:
+        return None, "a faded breakout re-plan needs the opening-range high and low"
+    if not (live > mid):
+        return None, ("the live price %s is not above the opening-range midpoint %s"
+                      % (_price(live), _price(round_cent(mid))))
+    level = breakout_level(plan)
+    if level is None:
+        return None, "a faded breakout re-plan needs the breakout level"
+    pct = _opt_num(c, "replan_max_below_breakout_pct", 1.0)
+    floor = float(level) * (1.0 - float(pct) / 100.0)
+    if live + EPS < floor:
+        return None, ("the live price %s is more than %s%% under the breakout level %s"
+                      % (_price(live), _num(pct), _price(round_cent(level))))
+    orr = plan.get("opening_range") or {}
+    ex = _load_exit()
+    rule = _replan_stop_rule(plan)
+    stop_param = None
+    if rule == "pct":
+        entry0, stop0 = _f(plan.get("entry")), _f(plan.get("stop"))
+        if not entry0 or stop0 is None or entry0 <= stop0:
+            return None, "a percent stop re-plan needs the original entry and stop"
+        stop_param = ex.D(round(100.0 * (entry0 - stop0) / entry0, 4))
+    target_r = _f(plan.get("target_r")) or 1.0
+    try:
+        built = ex.compute(live, rule, stop_param, "r", ex.D(target_r),
+                           or_high=orr.get("high"), or_low=orr.get("low"))
+    except ex.PlanError as e:
+        return None, "trader-exit refused the re-plan: %s" % e
+    stop, target = float(built["stop"]), float(built["target"])
+    risk_c = int(round((round_cent(live) - round_cent(stop)) * 100))
+    reward_c = int(round((round_cent(target) - round_cent(live)) * 100))
+    min_rr = _f(c.get("min_reward_risk")) or 0.0
+    if risk_c <= 0 or reward_c <= 0:
+        return None, "the re-plan reward:risk cannot be measured"
+    if min_rr and reward_c < min_rr * risk_c - EPS:
+        return None, ("the re-plan reward:risk %.2f is under your minimum %s"
+                      % (reward_c / float(risk_c), _num(min_rr)))
+    k, clock = _entry_slot_from_now(now, plan)
+    created = (now or parse_now(None)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    new_plan = dict(plan)
+    new_plan.update({
+        "setup": "orb_replan",
+        "entry": round_cent(live),
+        "stop": round_cent(stop),
+        "target": round_cent(target),
+        "stop_rule": rule,
+        "stop_label": built.get("stop_label") or plan.get("stop_label"),
+        "target_r": float(built["target_r"]),
+        "target_label": built.get("target_label") or plan.get("target_label"),
+        "risk_per_share": round(float(built["risk"]), 2),
+        "reward_risk": float(built["reward_risk"]),
+        "entry_bar": k,
+        "entry_time": clock,
+        "created_at": created,
+        "created_by": "trader-budget",
+        "status": "proposed",
+        "replanned_from": {
+            "entry": plan.get("entry"), "stop": plan.get("stop"), "target": plan.get("target"),
+            "created_at": plan.get("created_at"), "setup": plan.get("setup") or "orb",
+        },
+    })
+    edge = min_edge_pts(c)
+    if enforce_replay or replay is not None:
+        err, mc = None, None
+        if replay is None:
+            err = "no 5-minute bars to replay from the live price (pass --chart)"
+        else:
+            try:
+                mc = replay(new_plan, live)
+            except Exception as e:
+                err = "the time-machine replay failed: %s" % e
+        if err or not isinstance(mc, dict):
+            return None, err or "the time-machine replay returned nothing"
+        try:
+            ok, share, even = _load_timemachine().beats_breakeven(mc, edge)
+        except Exception as e:
+            return None, "could not read the replay: %s" % e
+        if not ok:
+            if share is None:
+                return None, "no replay hit the target or the stop, so the re-plan cannot clear min_edge_pts"
+            return None, ("the re-plan target-first rate %.1f%% does not beat breakeven %.1f%% by min_edge_pts %s"
+                          % (100.0 * share, 100.0 * even, _num(edge)))
+        new_plan["_replay"] = {"share": share, "even": even, "mc": mc, "edge": edge}
+    return new_plan, None
+
+
 def _rr_refusal(reward_c, risk_c, target, ref, stop, min_rr):
     return ("reward:risk %.2f (target %s, entry %s, stop %s) is under your minimum %s, so trader-risk "
             "would block it. No order. Skip it, or make a new plan with trader-exit."
             % (reward_c / float(risk_c), _price(target), _price(ref), _price(stop), _num(min_rr)))
 
 
-def live_gate(plan, price, cfg, now=None, replay=None, enforce_replay=False):
+def live_gate(plan, price, cfg, now=None, replay=None, enforce_replay=False,
+              replan_state=None, persist_replan=False):
     """Whether one setup survives the fresh price, before it takes a split slot.
 
     It qualifies only when the live price is not through the plan stop, the
@@ -633,6 +874,8 @@ def live_gate(plan, price, cfg, now=None, replay=None, enforce_replay=False):
     planned entry, or the signal is older than stale_signal_minutes. 0 disables
     each of those. replay(plan, live_price) returns a time-machine mc dict.
     enforce_replay: a required recheck with no replay does not qualify.
+    replan_state: path to replans.json. persist_replan records a successful
+    faded-breakout re-plan there.
     """
     c = dict(DEFAULTS)
     c.update(cfg or {})
@@ -744,6 +987,44 @@ def live_gate(plan, price, cfg, now=None, replay=None, enforce_replay=False):
             word = "above" if long else "below"
             rec["reason"] = ("the signal is stale and the live price %s is not %s the breakout level %s"
                              % (_price(live), word, _price(level_c)))
+            rec["replanned"] = False
+            if _flag(c.get("replan_faded")) and _is_long_orb(plan):
+                today = to_eastern(now).date().isoformat() if now is not None else str((plan or {}).get("date") or "")
+                if already_replanned(replan_state, today, sym) or _setup_key(plan) == "orb_replan":
+                    rec["reason"] = rec["reason"] + "; this symbol was already re-planned today"
+                    rec["replan_reason"] = "already re-planned today"
+                else:
+                    new_plan, why = try_replan_faded(plan, live, c, now, replay, enforce_replay)
+                    if new_plan:
+                        replay_info = new_plan.pop("_replay", None) or {}
+                        rec["replanned"] = True
+                        rec["reason"] = ("re-planned from the live price %s after the faded breakout; "
+                                         "stop %s, target %s" % (_price(live), _price(new_plan["stop"]),
+                                                                _price(new_plan["target"])))
+                        rec["replan_reason"] = rec["reason"]
+                        rec["stop"] = new_plan["stop"]
+                        rec["target"] = new_plan["target"]
+                        rec["sized_entry"] = new_plan["entry"]
+                        rec["reward_risk"] = new_plan.get("reward_risk")
+                        if replay_info:
+                            rec["target_first"] = None if replay_info.get("share") is None else round(replay_info["share"], 4)
+                            rec["breakeven"] = None if replay_info.get("even") is None else round(replay_info["even"], 4)
+                            rec["min_edge_pts"] = replay_info.get("edge")
+                            mc = replay_info.get("mc") or {}
+                            rec["p_target"] = mc.get("p_target")
+                            rec["p_stop"] = mc.get("p_stop")
+                        rec["passed"] = True
+                        rec["plan"] = {k: new_plan[k] for k in ("setup", "entry", "stop", "target", "replanned_from")
+                                       if k in new_plan}
+                        out["recheck"] = rec
+                        out["qualifies"] = True
+                        out["reason"] = rec["reason"]
+                        out["replanned_plan"] = new_plan
+                        if persist_replan:
+                            record_replan(replan_state, today, sym, new_plan)
+                        return out
+                    rec["replan_reason"] = why
+                    rec["reason"] = rec["reason"] + "; re-plan refused: " + (why or "guardrail")
             out["reason"] = rec["reason"]
             out["refusal"] = rec["reason"] + ". No order."
             out["recheck"] = rec
@@ -765,8 +1046,10 @@ def live_gate(plan, price, cfg, now=None, replay=None, enforce_replay=False):
             out["refusal"] = rec["reason"] + ". No order."
             out["recheck"] = rec
             return out
+        edge = min_edge_pts(c)
+        rec["min_edge_pts"] = edge
         try:
-            ok, share, even = _load_timemachine().beats_breakeven(mc)
+            ok, share, even = _load_timemachine().beats_breakeven(mc, edge)
         except Exception as e:
             rec["reason"] = "could not read the replay: %s" % e
             out["reason"] = rec["reason"]
@@ -781,8 +1064,8 @@ def live_gate(plan, price, cfg, now=None, replay=None, enforce_replay=False):
             if share is None:
                 rec["reason"] = "no replay hit the target or the stop, so the target-first rate cannot beat 1/(1+R)"
             else:
-                rec["reason"] = ("target-first rate %.1f%% is not above the breakeven %.1f%% (1/(1+%.2f))"
-                                 % (100.0 * share, 100.0 * even, rr or 0))
+                rec["reason"] = ("target-first rate %.1f%% does not beat the breakeven %.1f%% (1/(1+%.2f)) "
+                                 "by min_edge_pts %s" % (100.0 * share, 100.0 * even, rr or 0, _num(edge)))
             out["reason"] = rec["reason"]
             out["refusal"] = rec["reason"] + ". No order."
             out["recheck"] = rec
@@ -819,7 +1102,8 @@ def _fresh_live(price_doc, sym, now):
     return _f(price_doc.get(sym))
 
 
-def screen_plans(plans, price_doc, cfg, now=None, replay=None, enforce_replay=False):
+def screen_plans(plans, price_doc, cfg, now=None, replay=None, enforce_replay=False,
+                 replan_state=None):
     """Count split passes AFTER the live-price check.
 
     Only a setup that survives fresh-price reward:risk and a required recheck
@@ -830,7 +1114,8 @@ def screen_plans(plans, price_doc, cfg, now=None, replay=None, enforce_replay=Fa
         if not isinstance(plan, dict):
             continue
         sym = str(plan.get("symbol") or "").upper()
-        gate = live_gate(plan, _fresh_live(price_doc, sym, now), cfg, now, replay, enforce_replay)
+        gate = live_gate(plan, _fresh_live(price_doc, sym, now), cfg, now, replay, enforce_replay,
+                         replan_state=replan_state, persist_replan=False)
         reports.append(gate)
     survivors = [g["symbol"] for g in reports if g.get("qualifies")]
     dropped = [{"symbol": g["symbol"], "reason": g.get("reason") or ""} for g in reports if not g.get("qualifies")]
@@ -993,7 +1278,8 @@ def read_passes_state(path, today):
 
 def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=None,
                account_value=None, held_value=None, passes=None, entries_today=0,
-               now=None, replay=None, enforce_replay=False):
+               now=None, replay=None, enforce_replay=False, replan_state=None,
+               persist_replan=False):
     """Pure function: one plan + your rules -> the sizing (a dict). qty may be 0.
 
     limit          the limit price for a limit order (None = market)
@@ -1010,7 +1296,9 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
     entries_today  entries already placed today. Split sizing caps passes at the trades left.
     now            naive UTC, so a stale signal can be rechecked. None skips the age check.
     replay         replay(plan, live_price) -> a time-machine mc dict, for a required recheck.
-    enforce_replay a required recheck with no replay is a refusal. The command line sets this."""
+    enforce_replay a required recheck with no replay is a refusal. The command line sets this.
+    replan_state  path to replans.json, for the once-a-day faded-breakout re-plan.
+    persist_replan  record a successful re-plan in replan_state."""
     c = dict(DEFAULTS)
     c.update(cfg or {})
     if not isinstance(plan, dict):
@@ -1061,11 +1349,20 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
         ref, ref_from = round_cent(entry_plan), "plan"
     # The live-price gate uses the fresh price. A limit order is sized at its limit,
     # and is still blocked when that fresh price is already through the stop.
-    gate = live_gate(plan, None if limit is not None else price, c, now, replay, enforce_replay)
+    gate = live_gate(plan, None if limit is not None else price, c, now, replay, enforce_replay,
+                     replan_state=replan_state, persist_replan=persist_replan)
     if limit is not None and price is not None:
         stop_gate = live_gate(plan, price, c, now, replay=None, enforce_replay=False)
         if stop_gate.get("below_stop"):
             gate = stop_gate
+    if gate.get("replanned_plan"):
+        plan = gate["replanned_plan"]
+        entry_plan = _f(plan.get("entry")) or entry_plan
+        stop, target = _f(plan.get("stop")), _f(plan.get("target"))
+        if limit is None:
+            ref, ref_from = round_cent(entry_plan), "price"
+        if price is None:
+            price = entry_plan
     below = bool(gate.get("below_stop"))
     stop, target = round_cent(stop), round_cent(target)
     if not below and stop >= ref:
@@ -1209,6 +1506,7 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
         "order_type": "limit" if limit is not None else "market", "refusal": refusal,
         "recheck": gate.get("recheck"),
         "qualifies": bool(gate.get("qualifies")) and not refusal,
+        "replanned_plan": gate.get("replanned_plan"),
     }
 
 
@@ -1244,6 +1542,9 @@ def bracket_order(s):
             "entry_time": s["entry_time"], "flat_by": s["flat_by"]}
     if s.get("recheck"):
         note["recheck"] = s["recheck"]
+    if s.get("replanned_plan"):
+        note["setup"] = s["setup"]
+        note["replanned_from"] = (s["replanned_plan"] or {}).get("replanned_from")
     o.update({"why": why, "plan": note})
     return o
 
@@ -1269,6 +1570,8 @@ def plan_report(s, order, notes=()):
             lines.append("Skipped without a recheck: " + (rec.get("reason") or ""))
         elif rec.get("passed"):
             lines.append("Live-price recheck passed: " + (rec.get("reason") or ""))
+            if rec.get("replanned"):
+                lines.append("Re-planned the faded breakout from the live price.")
         else:
             lines.append("Live-price recheck failed: " + (rec.get("reason") or ""))
     if s.get("split_n"):
@@ -1621,7 +1924,7 @@ def _read_chart(path):
         return fh.read()
 
 
-def replay_for(chart, now, replays=10000):
+def replay_for(chart, now, replays=10000, min_edge=None):
     """replay(plan, live_price) -> mc, from one chart file or a directory of SYMBOL.json."""
     if not chart:
         return None
@@ -1640,7 +1943,8 @@ def replay_for(chart, now, replays=10000):
         if not text:
             return None
         tm = _load_timemachine()
-        doc = tm.replay_from_price(text, plan, live_price, now, replays=replays or 10000)
+        doc = tm.replay_from_price(text, plan, live_price, now, replays=replays or 10000,
+                                   min_edge=min_edge)
         return doc.get("mc")
 
     return replay
@@ -1697,7 +2001,9 @@ def run_plan(a, cfg):
         p, _, fresh = fresh_price(pdoc, sym, now)
         if p is not None and fresh:
             price = p
-    replay = replay_for(getattr(a, "chart", None), now, getattr(a, "replays", None) or 10000)
+    edge = min_edge_pts(cfg)
+    replay = replay_for(getattr(a, "chart", None), now, getattr(a, "replays", None) or 10000, min_edge=edge)
+    replan_state = replans_state_path(a.state) if getattr(a, "state", None) else None
     cash = None
     equity, held = None, 0.0
     if a.portfolio and os.path.exists(a.portfolio):
@@ -1712,7 +2018,8 @@ def run_plan(a, cfg):
     passes = a.passes
     if _flag(cfg.get("split_sizing")) and getattr(a, "plans", None):
         morning = merge_plans(load_morning_plans(a.plans, today), plan)
-        screened = screen_plans(morning, pdoc or {}, cfg, now, replay, enforce_replay=True)
+        screened = screen_plans(morning, pdoc or {}, cfg, now, replay, enforce_replay=True,
+                                replan_state=replan_state)
         passes = screened["live_passes"]
         notes.append("Order of operations: %s. %d of %d morning setups survived the live-price check."
                      % (ORDER_OF_OPERATIONS, screened["live_passes"], screened["morning_passes"]))
@@ -1729,7 +2036,7 @@ def run_plan(a, cfg):
             passes = saved
             notes.append("Split sizing uses %d, the live-price survivors recorded for today." % saved)
     s = size_trade(plan, cfg, a.budget, limit, price, cash, today, equity, held, passes, entries,
-                   now, replay, True)
+                   now, replay, True, replan_state=replan_state, persist_replan=True)
     if s.get("account_value") is not None and s["cap_basis"] < s["budget"] - 0.005:
         notes.append("Position cap uses the live account %s, under the %s budget, so a trade at the cap "
                      "stays inside trader-risk." % (money(s["cap_basis"]), money(s["budget"])))
@@ -1740,7 +2047,12 @@ def run_plan(a, cfg):
     if order and a.write:
         src = "trader/plan.json (%s %s %s)" % (s["symbol"], s["setup"] or "plan", s["date"] or today)
         write_orders(a.write, [order], cfg, src, now)
-    if a.write and s.get("recheck"):
+    if a.write and s.get("replanned_plan"):
+        written = dict(s["replanned_plan"])
+        if s.get("recheck"):
+            written["recheck"] = s["recheck"]
+        write_plan_files(a.plan, written)
+    elif a.write and s.get("recheck"):
         _stamp_plan_recheck(a.plan, s["recheck"])
     if a.json:
         print(json.dumps({"sizing": s, "orders": [order] if order else [], "notes": notes}, indent=2))

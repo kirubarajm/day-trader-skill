@@ -907,13 +907,14 @@ def _opts(a, cfg):
 
 def _load(a, sym, now):
     """(chart, now). An offline file without --now is read as of its own time."""
-    real_today = to_eastern(utc_now()).date()
     prepost = str(getattr(a, "setup", "") or "").replace("-", "_") == "premarket_high"
     if a.offline and now is None:
         ch = get_chart(sym, a.interval, offline=a.offline, prepost=prepost)
         return ch, (utc_of(ch["data_time"]) if ch.get("data_time") else utc_now())
     now = now or utc_now()
-    return get_chart(sym, a.interval, to_eastern(now).date(), a.offline, real_today, prepost), now
+    # --now pins the session, so the Yahoo range window is measured from that day.
+    today = to_eastern(now).date()
+    return get_chart(sym, a.interval, today, a.offline, today, prepost), now
 
 
 def cmd_check(a):
@@ -948,12 +949,11 @@ def cmd_watch(a):
         now_fn, sleep_fn = clock.now, clock.sleep
     else:
         now_fn, sleep_fn = utc_now, _sleep
-    real_today = to_eastern(utc_now()).date()
-
     prepost = str(a.setup).replace("-", "_") == "premarket_high"
 
     def provider(now):
-        return get_chart(sym, a.interval, to_eastern(now).date(), a.offline, real_today, prepost)
+        day = to_eastern(now).date()
+        return get_chart(sym, a.interval, day, a.offline, day, prepost)
 
     until = None
     if a.until:

@@ -114,6 +114,7 @@ class Flow(unittest.TestCase):
         self.state = os.path.join(self.d, "state", "broker.json")
         self.pf = os.path.join(self.d, "portfolio.json")
         self.none = os.path.join(self.d, "none")
+        self.plan = os.path.join(self.d, "plan.json")
 
     def tearDown(self):
         shutil.rmtree(self.d)
@@ -125,7 +126,8 @@ class Flow(unittest.TestCase):
     def run_risk(self, now=NOW):
         with redirect_stdout(io.StringIO()):
             return check.main(["--orders", self.orders, "--config", self.cfg, "--portfolio", self.pf,
-                               "--prices", self.none, "--state", self.state, "--now", now, "--out", self.risk])
+                               "--prices", self.none, "--state", self.state, "--plan", self.plan,
+                               "--now", now, "--out", self.risk])
 
     def state_doc(self):
         with open(self.state) as fh:
@@ -169,7 +171,7 @@ class Flow(unittest.TestCase):
 
         code, text, _ = run(self.args("result", "--index", "1", "--status", "placed", "--broker-id", "abc123",
                                       "--filled-qty", "8", "--filled-price", "364.20", "--portfolio", self.pf,
-                                      now="2026-10-19 10:16"))
+                                      "--plan", self.plan, now="2026-10-19 10:16"))
         self.assertEqual(code, 0)
         st = self.state_doc()
         self.assertEqual([r["status"] for r in st["orders"]], ["approved", "placed", "filled"])
@@ -197,7 +199,8 @@ class Flow(unittest.TestCase):
         self.run_risk()
         run(self.args("approve", "--index", "1", "--reply", "yes"))
         run(self.args("result", "--index", "1", "--status", "placed", "--broker-id", "abc",
-                      "--filled-qty", "8", "--filled-price", "364.20", "--portfolio", self.pf))
+                      "--filled-qty", "8", "--filled-price", "364.20", "--portfolio", self.pf,
+                      "--plan", self.plan))
         late = "2026-10-19 15:55"
         code, text, _ = run(["flatten", "--symbol", "TSLA", "--orders", self.orders, "--portfolio", self.pf,
                              "--plan", PLAN_PATH, "--config", self.cfg, "--now", late])
@@ -217,7 +220,8 @@ class Flow(unittest.TestCase):
         self.assertIn("READY", text)
         self.assertEqual(run(self.args("approve", "--index", "1", "--reply", "yes sell 8 TSLA", now=late))[0], 0)
         code, _, _ = run(self.args("result", "--index", "1", "--status", "placed", "--filled-qty", "8",
-                                   "--filled-price", "366.10", "--portfolio", self.pf, now="2026-10-19 15:56"))
+                                   "--filled-price", "366.10", "--portfolio", self.pf, "--plan", self.plan,
+                                   now="2026-10-19 15:56"))
         self.assertEqual(code, 0)
         with open(self.pf) as fh:
             pf = json.load(fh)
@@ -261,7 +265,7 @@ class Flow(unittest.TestCase):
 
     def test_result_needs_an_approval_and_decline_is_logged(self):
         self.run_risk()
-        code, _, err = run(self.args("result", "--index", "1", "--status", "placed"))
+        code, _, err = run(self.args("result", "--index", "1", "--status", "placed", "--plan", self.plan))
         self.assertEqual(code, 1)
         self.assertIn("no yes recorded", err)
         code, text, _ = run(self.args("decline", "--index", "1", "--reply", "no thanks"))
@@ -288,7 +292,8 @@ class Flow(unittest.TestCase):
         with open(self.pf, "w") as fh:
             json.dump(pf, fh)
         code, text, _ = run(["fill", "--symbol", "KO", "--side", "sell", "--qty", "2.5", "--price", "90",
-                             "--date", TODAY, "--portfolio", self.pf, "--config", self.cfg, "--state", self.state])
+                             "--date", TODAY, "--portfolio", self.pf, "--config", self.cfg, "--state", self.state,
+                             "--plan", self.plan])
         self.assertEqual(code, 0)
         with open(self.pf) as fh:
             pf = json.load(fh)
@@ -299,7 +304,8 @@ class Flow(unittest.TestCase):
         self.assertEqual(lots[0]["cost"], 35.0)
         self.assertEqual(self.state_doc()["orders"][-1]["status"], "filled")
         code, _, err = run(["fill", "--symbol", "KO", "--side", "sell", "--qty", "5", "--price", "90",
-                            "--portfolio", self.pf, "--config", self.cfg, "--state", self.state])
+                            "--portfolio", self.pf, "--config", self.cfg, "--state", self.state,
+                            "--plan", self.plan])
         self.assertEqual(code, 1)
         self.assertNotIn("Traceback", err)
 

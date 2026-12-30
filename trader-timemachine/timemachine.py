@@ -94,7 +94,8 @@ SAMPLE_PATHS = 160
 BAND_PATHS = 2000
 BAND_Q = (0.05, 0.25, 0.5, 0.75, 0.95)
 HIST_BINS = 24
-COIN_FLIP = 0.05     # verdict thresholds, see the docstring
+COIN_FLIP = 0.05     # default verdict / replay-edge threshold; config min_edge_pts
+MIN_EDGE_FLOOR = 0.02
 STRONG = 0.15
 MANY_NEITHER = 0.40
 EPOCH = datetime.datetime(1970, 1, 1)
@@ -742,7 +743,8 @@ def resolve_rule(plan, entry_day):
     None for any other setup."""
     if str(plan.get("setup") or "").lower().replace("-", "_") == "premarket_high":
         return resolve_premarket_rule(plan)
-    if plan["setup"].lower() != "orb":
+    setup = str(plan.get("setup") or "").lower().replace("-", "_")
+    if setup not in ("orb", "orb_replan"):
         return None
     long = plan["side"] == "buy"
     n = plan["opening_range"]["minutes"] // 5
@@ -774,6 +776,38 @@ def _until12(mc):
     return clock12(int(t[:2]) * 60 + int(t[3:]))
 
 
+def resolve_min_edge_pts(cfg=None, warn=True):
+    """min_edge_pts from config. Missing or invalid -> 0.05. Below 0.02 is clamped."""
+    raw = None
+    if isinstance(cfg, dict) and "min_edge_pts" in cfg:
+        raw = cfg.get("min_edge_pts")
+    if raw is None or raw == "":
+        return COIN_FLIP
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return COIN_FLIP
+    if math.isnan(value) or math.isinf(value) or value < 0:
+        return COIN_FLIP
+    if value < MIN_EDGE_FLOOR:
+        if warn:
+            print("min_edge_pts %s is under the 0.02 floor; using 0.02." % raw, file=sys.stderr)
+        return MIN_EDGE_FLOOR
+    return value
+
+
+def load_edge_config(path):
+    """Read a trader/config.json style file. Missing file: empty dict."""
+    if not path or not os.path.exists(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
 def lean(mc):
     """(gap, share, break_even): the target's share of the replays that hit one side,
     minus the share that breaks even at the target's R. None when nothing hit a side."""
@@ -785,17 +819,21 @@ def lean(mc):
     return share - even, share, even
 
 
-def beats_breakeven(mc):
+def beats_breakeven(mc, min_edge=None):
     """(ok, share, breakeven). ok when the target-first share of the replays that
-    hit one side is strictly above 1/(1+R). share is None when nothing hit a side."""
+    hit one side beats 1/(1+R). With min_edge None the share only has to be
+    strictly above breakeven (today's live-recheck rule). With min_edge set,
+    the gap must be at least that fraction. share is None when nothing hit a side."""
     lv = lean(mc)
     if lv is None:
         return False, None, None
     gap, share, even = lv
-    return gap > 0, share, even
+    if min_edge is None:
+        return gap > 0, share, even
+    return gap + 1e-12 >= float(min_edge), share, even
 
 
-def verdict(mc):
+def verdict(mc, min_edge=None):
     """One line from the numbers, see the docstring for the thresholds."""
     pt, ps = mc["p_target"], mc["p_stop"]
     lv = lean(mc)
@@ -805,7 +843,8 @@ def verdict(mc):
     d, share, even = lv
     r = mc.get("r_at_target") or 1.0
     one_r = abs(r - 1.0) < 0.005
-    if abs(d) < COIN_FLIP:
+    edge = COIN_FLIP if min_edge is None else float(min_edge)
+    if abs(d) < edge:
         head = "Close to a coin flip" if one_r else "Close to break-even"
     elif abs(d) < STRONG:
         head = "Leans toward the target" if d > 0 else "Leans toward the stop"
@@ -818,7 +857,7 @@ def verdict(mc):
             "it did in %.0f %% (%s)." % (head, round(r, 2), 100 * even, 100 * share, odds))
 
 
-def verdict_notes(mc):
+def verdict_notes(mc, min_edge=None):
     """The lines printed right below the verdict, so nothing reads as one-sided."""
     notes = []
     pn = mc.get("p_neither", 0)
@@ -827,13 +866,14 @@ def verdict_notes(mc):
                      % (100 * pn, _until12(mc), _until12(mc)))
     lv = lean(mc)
     avg = mc.get("avg_R")
-    if lv and abs(lv[0]) >= COIN_FLIP and avg is not None and avg != 0 and (avg > 0) != (lv[0] > 0):
+    edge = COIN_FLIP if min_edge is None else float(min_edge)
+    if lv and abs(lv[0]) >= edge and avg is not None and avg != 0 and (avg > 0) != (lv[0] > 0):
         notes.append("Average R is %+.3f all the same: the replays that hit neither pull it the other way." % avg)
     return notes
 
 
 def replay_from_price(text, plan, live_price, now_utc, replays=10000, seed=19, window=2, until=None,
-                      source="live-recheck"):
+                      source="live-recheck", min_edge=None):
     """The same time-machine path, started at a live price instead of the planned entry.
 
     The plan's stop and target stay. Reward:risk and the replays are measured from
@@ -841,10 +881,11 @@ def replay_from_price(text, plan, live_price, now_utc, replays=10000, seed=19, w
     raw = dict(plan or {})
     raw["entry"] = live_price
     norm = normalize_plan(raw, (plan or {}).get("from") or "live-recheck")
-    return time_machine(text, norm, now_utc, replays, seed, window, until, source)
+    return time_machine(text, norm, now_utc, replays, seed, window, until, source, min_edge=min_edge)
 
 
-def time_machine(text, plan, now_utc, replays=10000, seed=19, window=2, until=None, source="yahoo"):
+def time_machine(text, plan, now_utc, replays=10000, seed=19, window=2, until=None, source="yahoo",
+                 min_edge=None):
     """Chart JSON text + a normalized plan -> the timemachine.json document."""
     if not 1 <= replays <= 1000000:
         raise TMError("--replays must be between 1 and 1,000,000")
@@ -924,8 +965,9 @@ def time_machine(text, plan, now_utc, replays=10000, seed=19, window=2, until=No
         "plan": plan_out,
         "mc": mc,
         "history": history,
-        "verdict": verdict(mc),
-        "verdict_notes": verdict_notes(mc),
+        "verdict": verdict(mc, min_edge),
+        "verdict_notes": verdict_notes(mc, min_edge),
+        "min_edge_pts": COIN_FLIP if min_edge is None else float(min_edge),
         "warnings": warn,
         "note": ("A simulation built from %s's own last %d full sessions. It is not a prediction: earnings, "
                  "news and halts can do things those sessions never did. Same seed, same numbers." % (sym, len(sessions))),
@@ -1069,7 +1111,9 @@ def compute(a):
         text, source = read_offline(a.offline, plan["symbol"]), "offline"
     else:
         text, source = fetch_chart(plan["symbol"], prepost=prepost), "yahoo"
-    return time_machine(text, plan, now, a.replays, a.seed, a.window, a.until, source)
+    cfg = load_edge_config(getattr(a, "config", None) or "trader/config.json")
+    edge = resolve_min_edge_pts(cfg)
+    return time_machine(text, plan, now, a.replays, a.seed, a.window, a.until, source, min_edge=edge)
 
 
 def cmd_run(a):
@@ -1128,6 +1172,8 @@ def main(argv=None):
         p.add_argument("--until", help="end each replay at this time (default 16:00, the close)")
         p.add_argument("--offline", metavar="FILE", help="a saved Yahoo chart JSON (.json or .json.gz), no network")
         p.add_argument("--now", help='pretend it is this time ("2026-10-19 10:15" New York, or ISO with Z)')
+        p.add_argument("--config", default="trader/config.json",
+                       help="rules, including min_edge_pts (default trader/config.json)")
 
     p = sub.add_parser("run", help="replay the plan: 10,000 simulated sessions plus the history")
     common(p)

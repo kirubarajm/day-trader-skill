@@ -41,7 +41,8 @@ python3 "${CLAUDE_SKILL_DIR}/timemachine.py" chart --from           # ASCII fan 
 
 Other flags: `--replays N`, `--seed N` (default 19), `--window N` (default 2
 bars), `--offline FILE` (a saved Yahoo chart JSON, `.json` or `.json.gz`),
-`--now "2026-10-19 10:15"` (New York time) to pin the clock.
+`--now "2026-10-19 10:15"` (New York time) to pin the clock, `--config FILE`
+(default `trader/config.json`) for `min_edge_pts`.
 
 ## What it reads and writes
 
@@ -74,10 +75,12 @@ bars), `--offline FILE` (a saved Yahoo chart JSON, `.json` or `.json.gz`),
 5. **The verdict** is one line from the numbers. It looks only at the
    replays that hit one side, and asks how often the target came first. A
    bigger target needs to win less often to break even: 1 in (1 + R). That
-   is 50 % at 1R, 33 % at 2R, 25 % at 3R. Less than 5 points from break-even:
-   "Close to a coin flip" at 1R, "Close to break-even" at any other R. 5 to
-   15 points: "Leans toward the target" or "Leans toward the stop". 15 or
-   more: "Strongly toward" one of them. So a 2R plan with target first
+   is 50 % at 1R, 33 % at 2R, 25 % at 3R. Less than `min_edge_pts` from
+   break-even (default 0.05, which is 5 points; a missing or invalid key
+   uses 0.05; a value under 0.02 is clamped to 0.02 and a one-line warning
+   is printed): "Close to a coin flip" at 1R, "Close to break-even" at any
+   other R. From that cutoff up to 15 points: "Leans toward the target" or
+   "Leans toward the stop". 15 or more: "Strongly toward" one of them. So a 2R plan with target first
    24.1 % and stop first 50.5 % is close to break-even (it needs 33 % of
    the 74.6 % that hit a side, and got 32 %), not a loser.
 6. **A pre-market high plan** (`setup` `premarket_high`) uses this same
@@ -183,9 +186,12 @@ Yahoo keeps about 60 days of 5-minute bars. It does not place an order.
 -   A live-price recheck in trader-budget calls this same path
   (`replay_from_price`) with the live price as the entry and the plan's stop
   and target unchanged. The target-first share of the replays that hit one
-  side has to be strictly above 1/(1+R). That is the same breakeven the
-  verdict uses. On a pre-market high plan the stale-signal check uses the
-  pre-market high as the breakout level.
+  side has to beat 1/(1+R) by `min_edge_pts` (default 0.05, floor 0.02).
+  That is the same cutoff the verdict uses. `size.py` passes the same
+  config value into the replay check. On a pre-market high plan the
+  stale-signal check uses the pre-market high as the breakout level.
+  A faded opening-range re-plan (`setup` `orb_replan`) uses this same path
+  from the live price, with the new stop and target.
 
 ## What it never does
 

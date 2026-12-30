@@ -52,7 +52,7 @@ is a real yes for that order, builds the flatten ticket, and keeps the log in
 | --- | --- |
 | `trader/orders.json` | the proposed orders (trader-budget writes it; `flatten` replaces it) |
 | `trader/state/risk.json` | trader-risk's verdicts; only a PASS from today is READY |
-| `trader/state/broker.json` | every yes, no, placed, failed and filled, with each entry's max loss |
+| `trader/state/broker.json` | every yes, no, placed, failed and filled, with each entry's max loss. An `orb_replan` entry keeps kind `entry` and also records setup `orb_replan` |
 | `trader/portfolio.json` | cash and shares, updated by `fill`, by `result --filled-qty`, and by `fill --broker snapshot.json` |
 | `trader/plan.json` | the flat-by time for `flatten`. `flatten` reads `trader/plans/SYMBOL.json` for the symbol being closed. `tidy-plans` closes a `live` plan from an earlier New York day when this portfolio holds no shares |
 

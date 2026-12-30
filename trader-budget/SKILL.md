@@ -90,11 +90,28 @@ If `trader/config.json` does not exist, copy `config.example.json` into
   a pass. The opening-range stop stays. The size is redone from the live price inside the same
   dollar caps. Reward:risk from that price to the original target has to meet `min_reward_risk`.
   The time machine is replayed from the live price (`--chart` is the 5-minute bars) and the
-  target-first rate has to beat 1/(1+R). A stale signal also has to still be above the breakout,
+  target-first rate has to beat 1/(1+R) by `min_edge_pts`. A stale signal also has to still be above the breakout,
   the opening-range high or the plan's level. For a pre-market high breakout
   the breakout level is the pre-market high. A live price more than `max_chase_pct` past the
   entry is skipped with no recheck. A fresh price at or below the plan stop is a hard block.
   The result and the reason are printed and stored on the plan and on the order.
+- **min_edge_pts** (0.05). A missing or invalid key uses 0.05. A value under 0.02 is clamped
+  to 0.02 and a one-line warning is printed. The live-price replay, the faded-breakout
+  re-plan replay, and the time-machine verdict all use this cutoff.
+- **replan_faded** (false) and **replan_max_below_breakout_pct** (1.0). A missing key keeps
+  today's refusal: a stale signal whose live price is not above the breakout is dropped.
+  When `replan_faded` is true, a long opening-range plan that hits that refusal can be
+  rebuilt once per symbol per New York day from the live price, but only while the live
+  price is above the opening-range midpoint and no more than
+  `replan_max_below_breakout_pct` under the breakout. The new stop and target come from
+  trader-exit for the plan's stop rule and target R, entry = live price. The new plan must
+  meet `min_reward_risk` and pass the time machine at `min_edge_pts` (`--chart` required;
+  no bars fails closed). It counts against `max_trades_per_day`, the loss limits, the
+  position cap and split slots, and still goes through trader-risk. The plan files, the
+  order plan block, and the broker log use setup `orb_replan` (kind stays `entry`) and
+  `replanned_from` with the original entry, stop, target and created_at. The recheck
+  block records `replanned: true` and the reason. The once-a-day record is
+  `trader/state/replans.json`, beside the broker state file.
 - The day limits trader-risk enforces: **max_daily_loss_usd** (150), **max_trades_per_day** (3),
   **min_reward_risk** (1.0), **require_stop** (true), **no_entries_before** / **no_entries_after**
   ("09:45" / "15:30") and **flat_by** ("15:55"), all New York time.

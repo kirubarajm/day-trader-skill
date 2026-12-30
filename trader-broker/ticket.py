@@ -772,7 +772,7 @@ def already_logged(state, symbol, side, qty, price, date=None, broker_id=None):
 
 
 def log_fill(state_path, now, today, symbol, side, qty, price, kind=None, realized_loss=None,
-             max_loss=None, broker_order_id=None):
+             max_loss=None, broker_order_id=None, setup=None):
     """A fill in the log, so trader-risk can count entries, realized losses and day trades.
 
     Buys and sells are both recorded. The same broker id, or the same symbol, side,
@@ -789,6 +789,8 @@ def log_fill(state_path, now, today, symbol, side, qty, price, kind=None, realiz
         "qty": _str_num(float(qty)), "price": float(price), "kind": kind,
         "plain": "%s %s %s at %s" % (side.upper(), _str_num(float(qty)), symbol, _p(price)),
     }
+    if setup:
+        rec["setup"] = setup
     if realized_loss is not None:
         rec["realized_loss"] = round(float(realized_loss), 2)
     if max_loss is not None:
@@ -925,8 +927,11 @@ def sync_from_broker(portfolio_path, state_path, broker, cfg, now, today, plan_p
         if realized is None and fill["side"] == "sell":
             realized = sell_realized_loss(previous, fill["symbol"], fill["qty"], fill["price"])
         kind = "entry" if fill["side"] == "buy" else "exit"
+        setup = None
+        if plan_path and fill["side"] == "buy":
+            setup = (plan_for_symbol(plan_path, fill["symbol"]) or {}).get("setup")
         log_fill(state_path, now, today, fill["symbol"], fill["side"], fill["qty"], fill["price"],
-                 kind, realized, loss, fill.get("id"))
+                 kind, realized, loss, fill.get("id"), setup)
         state = load_state(state_path)
     pf = _portfolio_from_broker(broker, previous, cfg)
     if pf is not None:
@@ -1266,6 +1271,9 @@ def cmd_approve(a):
            "qty": order.get("qty"), "kind": kind_of(order, rv), "max_loss": loss, "stop": stop,
            "plain": plain(order), "status": "approved", "reply": a.reply,
            "paper": bool(cfg.get("paper", True)), "broker": cfg.get("broker", "alpaca")}
+    setup = (order.get("plan") or {}).get("setup")
+    if setup:
+        rec["setup"] = setup
     state.setdefault("orders", []).append(rec)
     write_json(a.state, state)
     print("Recorded your yes for order %d: %s." % (a.index, plain(order)))
@@ -1313,7 +1321,7 @@ def cmd_result(a):
         raise TicketError("order %d has no yes recorded today; a result can only follow an approval" % a.index)
     new = {"at": ny_iso(now), "date": today, "index": a.index, "fingerprint": fp, "symbol": rec["symbol"],
            "side": rec["side"], "plain": rec["plain"], "status": a.status}
-    for k in ("qty", "kind", "max_loss", "stop"):
+    for k in ("qty", "kind", "max_loss", "stop", "setup"):
         if rec.get(k) is not None:
             new[k] = rec[k]
     if a.broker_id:
@@ -1339,7 +1347,7 @@ def cmd_result(a):
         if loss is None and str(rec.get("side") or "").lower() == "buy":
             loss = _entry_loss(plan_path, a.orders, rec["symbol"], a.filled_qty, a.filled_price)
         log_fill(a.state, now, today, rec["symbol"], rec["side"], a.filled_qty, a.filled_price,
-                 kind, realized, loss, a.broker_id)
+                 kind, realized, loss, a.broker_id, rec.get("setup"))
         if loss is not None and str(rec.get("side") or "").lower() == "buy":
             stamp_entry_max_loss(a.state, today, rec["symbol"], loss)
         pf = read_json(a.portfolio, "portfolio", required=False) or {}
@@ -1385,7 +1393,10 @@ def cmd_fill(a):
                 raise
             pf = read_json(a.portfolio, "portfolio", required=False) or {"cash": 0, "positions": []}
         kind = "entry" if a.side == "buy" else "exit"
-        log_fill(a.state, now, date, a.symbol, a.side, a.qty, a.price, kind, realized, loss, None)
+        setup = None
+        if a.side == "buy":
+            setup = (plan_for_symbol(plan_path, a.symbol) or {}).get("setup")
+        log_fill(a.state, now, date, a.symbol, a.side, a.qty, a.price, kind, realized, loss, None, setup)
         if loss is not None:
             stamp_entry_max_loss(a.state, date, a.symbol, loss)
         _mark_plan_for_fill(plan_path, a.symbol, a.side, pf, orders_path)
